@@ -15,6 +15,8 @@ use ocean_protocol::ToolResultMessage;
 use ocean_runtime::{tools::bash::BashTool, AgentTool, AgentToolResult};
 use tower::ServiceExt;
 
+mod waits;
+
 const ENV: &[&str] = &[
     "OCEAN_AUTH_FILE",
     "OCEAN_CODEX_AUTH_FILE",
@@ -99,6 +101,8 @@ impl Fixture {
             inbox: Arc::default(),
             hears_jobs: true,
             runs_commands: true,
+            waits: true,
+            woken: true,
             runtime: Arc::clone(&self.state.runtime),
         }
     }

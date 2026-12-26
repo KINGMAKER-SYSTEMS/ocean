@@ -358,6 +358,7 @@ mod tests {
             started_ms: 0,
             finished_ms: None,
             background: false,
+            wait: None,
         };
         store.create_job(&job, 64).unwrap().unwrap();
         store.detach_job(job.id).unwrap();

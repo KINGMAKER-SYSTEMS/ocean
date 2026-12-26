@@ -252,6 +252,7 @@ fn add_job(store: &SessionMessageStore, name: &str) -> (i64, RequestId) {
         started_ms: at,
         finished_ms: None,
         background: true,
+        wait: None,
     };
     let number = store.create_job(&job, 64).unwrap().unwrap();
     store.detach_job(job.id).unwrap();

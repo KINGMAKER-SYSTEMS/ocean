@@ -141,6 +141,7 @@ fn essential_tool(name: &str) -> bool {
             | "glob"
             | "grep"
             | "jobs"
+            | "wait_for"
             | "session_send"
             | "session_ask"
     )
@@ -3018,9 +3019,9 @@ const BUDGET_EXHAUSTED_TOOL_RESULT: &str = "not executed: the tool-call budget f
      exhausted. Do not call tools. Reply to the user in plain prose with what you did, what you \
      found, and what is left to do.";
 
-/// Result recorded for a call that came after a command in the same step, when that
-/// command went on in the background without having been asked to.
-const NOT_STARTED: &str = "not started: the command before it is not done and went on in the \
+/// Result recorded for a call that came after another one in the same step, when that one
+/// goes on in the background: a command that was not asked to, or a wait.
+const NOT_STARTED: &str = "not started: the call before it is not done and goes on in the \
      background. If this does not need it, call it again.";
 
 /// Last-resort reply for a turn that used every round and still produced no
@@ -6237,6 +6238,7 @@ mod tests {
             "glob",
             "grep",
             "jobs",
+            "wait_for",
             "session_send",
             "session_ask",
         ] {

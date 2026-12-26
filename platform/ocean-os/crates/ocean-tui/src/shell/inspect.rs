@@ -651,15 +651,18 @@ impl Page {
 
     fn jobs(&mut self, jobs: &[Job]) {
         if jobs.is_empty() {
-            self.say("no command of this chat runs", theme::COMMENT);
+            self.say(
+                "this chat runs no command and waits for nothing",
+                theme::COMMENT,
+            );
         }
         for job in jobs {
             let (mark, color, state) = match (job.finished_ms, job.exit) {
                 (None, _) => {
-                    let waits = if job.background {
-                        ""
-                    } else {
-                        ", the turn waits for it"
+                    let waits = match &job.wait {
+                        Some(wait) => format!(", until {}", clock(wait.until_ms)),
+                        None if job.background => String::new(),
+                        None => ", the turn waits for it".into(),
                     };
                     let state = format!("started {}{waits}", since(job.started_ms));
                     (g("● ", "* "), theme::GREEN, state)
@@ -734,6 +737,15 @@ pub fn since(ms: i64) -> String {
         "now" => "just now".into(),
         age => format!("{age} ago"),
     }
+}
+
+/// The local time, with the day if that is not today.
+fn clock(ms: i64) -> String {
+    let at = chrono::DateTime::from_timestamp_millis(ms).unwrap_or_default();
+    let at = at.with_timezone(&chrono::Local);
+    let is_today = at.date_naive() == chrono::Local::now().date_naive();
+    let format = if is_today { "%H:%M" } else { "%H:%M on %b %-d" };
+    at.format(format).to_string()
 }
 
 #[cfg(test)]

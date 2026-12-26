@@ -16,7 +16,7 @@ use ocean_protocol::{
     Message, Model, Provider, StopReason, StreamOptions, Usage,
 };
 use ocean_runtime::jobs::{runner, Runner, Stream};
-use ocean_runtime::tools::bash::BashTool;
+use ocean_runtime::tools::{bash::BashTool, wait_for::WaitForTool};
 use ocean_runtime::{AgentConfig, AgentEvent, AgentTool, AgentToolResult, SteeringMessage};
 use serde_json::{json, Value};
 
@@ -131,6 +131,90 @@ async fn a_command_that_ends_in_its_call_gives_the_same_result_as_without_a_job(
             (Err(expected), Err(result)) => assert_eq!(result, expected, "{args}"),
             (expected, result) => panic!("{args}: {expected:?} and {result:?}"),
         }
+    }
+}
+
+/// Only a sleep that would go to the background anyway is another thing than a command.
+#[tokio::test]
+async fn a_long_sleep_is_a_wait_and_holds_up_nothing_that_comes_after_it() {
+    let begun = Instant::now();
+    for woken in [true, false] {
+        let host = new_host();
+        host.woken.set(woken).unwrap();
+        let bash = BashTool::new().with_argv_mode().with_jobs(host.clone());
+        for args in [
+            json!({"command": "sleep 300"}),
+            json!({"command": "sleep 5m", "timeout_ms": 120_000}),
+            json!({"argv": ["sleep", "300"]}),
+        ] {
+            let result = bash.execute("call", args.clone()).await.unwrap();
+            assert_eq!(text(&result), "wait_for 5 min 0 s", "{args}");
+        }
+        assert_eq!(host.waits.lock().unwrap().len(), 3);
+        // This one is a clock beside other work.
+        let args = json!({"command": "sleep 300", "background": true});
+        let result = bash.execute("call", args).await.unwrap();
+        assert!(text(&result).contains("job 1 runs in the background"));
+        end(&host, 1).await;
+
+        let args = json!({"command": "sleep 1; echo done"});
+        let result = bash.execute("call", args).await.unwrap();
+        assert_eq!(text(&result), "done\n\n[exit 0]");
+        let args = json!({"command": "sleep 300; echo done", "timeout_ms": 500});
+        let error = bash.execute("call", args).await.unwrap_err();
+        assert!(
+            error.starts_with("command timed out after 500ms"),
+            "{error}"
+        );
+        assert_eq!(host.waits.lock().unwrap().len(), 3);
+    }
+
+    let host = new_host();
+    host.woken.set(true).unwrap();
+    let bash = BashTool::new().with_jobs(host.clone());
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("file");
+    // The rest of the command is not lost.
+    let command = format!("sleep 121; echo done > {}", file.display());
+    let result = bash.execute("call", json!({ "command": command }));
+    let result = result.await.unwrap();
+    assert!(text(&result).contains("begins with a long sleep"));
+    assert!(result.goes_on.is_some_and(|goes_on| goes_on.cut_off));
+    assert!(host.folder(1).is_running() && host.waits.lock().unwrap().is_empty());
+    end(&host, 1).await;
+    assert!(begun.elapsed() < Duration::from_secs(60));
+}
+
+/// Every request carries the definition: 690 bytes, or about 170 tokens.
+#[test]
+fn the_definition_of_the_wait_is_short() {
+    for woken in [true, false] {
+        let host = new_host();
+        host.woken.set(woken).unwrap();
+        let tool = WaitForTool::new(host, PathBuf::from("/"));
+        let ends = tool.description().contains("your turn ends here");
+        assert_eq!(ends, woken);
+        let bytes =
+            tool.name().len() + tool.description().len() + tool.parameters().to_string().len();
+        assert!(bytes < 660, "{bytes}");
+    }
+}
+
+/// It is not told to end its turn, because nothing would begin the next one.
+#[tokio::test]
+async fn a_chat_that_does_not_go_on_by_itself_is_told_how_to_wait_for_a_job() {
+    for woken in [None, Some(true), Some(false)] {
+        let host = new_host();
+        if let Some(woken) = woken {
+            host.woken.set(woken).unwrap();
+        }
+        let bash = BashTool::new().with_jobs(host.clone());
+        let args = json!({"command": "sleep 60", "background": true});
+        let result = bash.execute("call", args).await.unwrap();
+        let ends = text(&result).contains("end your turn");
+        let waits = text(&result).contains("call `wait_for` with job 1");
+        assert_eq!((ends, waits), (woken != Some(false), woken == Some(false)));
+        end(&host, 1).await;
     }
 }
 

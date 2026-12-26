@@ -4982,12 +4982,13 @@ fn narrow_tools(mut tools: Vec<SharedTool>, allowlist: Option<&[String]>) -> Vec
 /// Built-in tools a turn offers only under its client, harness profile or workspace, only
 /// when the owner has machines, only outside of a job, or only when it is known whose
 /// notes its chat uses.
-const TURN_GATED_TOOL_NAMES: [&str; 14] = [
+const TURN_GATED_TOOL_NAMES: [&str; 15] = [
     DEVICE_ACTION_TOOL,
     "recall",
     "retain",
     "memory_edit",
     "jobs",
+    "wait_for",
     "lsp",
     "hashline_edit",
     "ast_grep",

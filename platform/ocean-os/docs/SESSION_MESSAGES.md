@@ -45,6 +45,8 @@ gate of either.
 - **Task**: a message that gets exactly one result.
 - **Job**: a shell command that goes on after its tool call. Its message has no turn.
   See [Jobs](#jobs).
+- **Wait**: a job without a command: the chat waits for something that Ocean looks for.
+  See [Waits](#waits).
 - **Wake**: a turn that Ocean starts in an idle chat, because a result has come that the
   chat waited for. Nobody wrote its message. See [Wakes](#wakes).
 - **Helper**: a session that works on another session's task. See [Helpers](#helpers).
@@ -151,6 +153,7 @@ Also `planned`: `GET /v1/messages?origin=<id>` for one whole chain.
 | `session_list` | Shows who gave the session its task, its helpers with their states and questions, and results that have not reached it yet | `built` |
 | `session_ask` | Asks whoever gave the task. The turn ends with it | `built` |
 | `session_cancel` | Stops a task that the session sent, with everything beneath it | `built` |
+| `wait_for` | Waits for a job, a line, a file or a time. See [Waits](#waits) | `built` |
 
 Ocean ties each tool to the session, the turn and the message that uses it. A
 model never says who it is. `session_ask` is for a session that works on somebody's
@@ -490,6 +493,47 @@ end. When Ocean reaches its [limit for disk space](OPERATIONS.md#disk-space), ou
 which the chat has read the result goes sooner. One note to a chat holds at most 32 KiB of results, and the longest ones lose
 their middle.
 
+## Waits
+
+Everything here is `built`. An agent that wants to know when something has happened calls
+`wait_for`, instead of asking again and again.
+
+| `what` | It is over when | `target` | `pattern` |
+| --- | --- | --- | --- |
+| `job` | A job of this chat has ended. The chat gets the result of the job and nothing else | Its number | |
+| `line` | A file, or what a job of this chat prints, has a line that matches. A line without an end counts | A path or a number | A regular expression |
+| `file` | The file exists | A path | With the version that an earlier answer named: the file is another one by its time, size or number |
+| `time` | `limit_secs` are over | | |
+
+What happened before the call counts, and is the result of the call. Of a file, its last
+1 MiB from before the call is searched. After `limit_secs`, an hour if the call names none
+and seven days at the most, the chat hears that it did not happen. It hears at once when it
+can no longer happen, because the job has ended or the file was gone for ten seconds.
+
+What follows depends on whether Ocean may [wake](#wakes) the chat:
+
+| Who | What the call does |
+| --- | --- |
+| A chat that is woken: `tui`, `agentsworld-chat`, the Surface clients, `surface-mobile`, connected devices | The turn ends with the call. The wait goes on as a job of the chat, and its end wakes the chat |
+| A chat in Zed, and any chat in its 20th wake in a row | The call holds the turn until it has happened, for ten minutes at the most, or until the person sends a message. Then the agent can call again. Nothing would begin another turn there |
+| Programs such as the workers of AgentsWorld, helpers, rooms, and clients for speech, Slack and canvas | There is no such tool. A program takes the end of a turn for the end of the work, a helper has a time limit, and in a phone call nobody would know what the silence means. A command can still sleep |
+
+A wait has a number among the jobs and shares their limits, their one note, their wakes and
+all ways to stop them. One that somebody stopped wakes nobody, like a job. No program runs
+for it: the daemon looks once a second at a line or a file, and at the clock every 30
+seconds. So it goes on after a restart, also one of the computer, and looks first whether
+it happened meanwhile. After the computer slept it is half a minute late at the most.
+
+`wait_for` reads what the tool `read` reads and asks for as little. It knows only the jobs
+of its own chat. A named agent has it if it lists `wait_for` and `jobs`; without it, its long
+sleeps stay commands.
+
+In a chat with jobs, a command that does nothing but `sleep` for more than two minutes
+becomes a wait for that time. If more comes after the sleep and Ocean may wake the chat, it
+goes to the background at once and not only after two minutes. A shorter sleep, and one
+whose call has a `timeout_ms`, stays what it was: its result comes sooner that way, and it
+uses up no wake.
+
 ## Who may reach whom
 
 | Rule | Status |
@@ -550,6 +594,7 @@ guesses.
 | The end of a turn cannot be saved | It stays in memory and is tried again. `/health` counts it in `message_writes_pending` | `built` |
 | The daemon is too old for a field | It ignores the field and does not echo it. `session_messages` in `/health` says what it knows | `built` |
 | Ocean stops while it wakes a session | The results are owed again and come with another wake, at the next start | `built` |
+| Ocean stops while a chat waits for a line, a file or a time | The next daemon goes on with it. What happened meanwhile counts, and then the time | `built` |
 | The model cannot be reached for any wake | The results stay `owed` and come with the next turn | `built` |
 | The same, and the session works on a task of its own | That ends as `failed` with `wake_failed` | `built` |
 | The provider of a wake is at its limit | The chat waits for it like after a turn of the person. The results stay `owed` meanwhile | `built` |
@@ -590,6 +635,7 @@ with every tool that the agent lists. Level 1 to 3 do not know the states `queue
 | An open question | It closes it when a turn of that task ends | Tells the helper that nobody answered |
 | A message that waits for a provider | Level 6 goes on with it, after a wake as a program would. Levels 4 and 5 show it as `waiting`, and end it when its deadline passes, a day after its time. Below that it is left alone | Ends the wait if the chat had a newer turn meanwhile |
 | The message of a job that still runs | One that knows no jobs ends it. One that does watches the job to its end, which wakes nobody | Opens it again, and wakes the chat once when the job has ended. If the job has ended meanwhile, it wakes the chat for that, unless that was more than a day ago or somebody has stopped the chat since |
+| A [wait](#waits) | One that knows no jobs ends its message. One that does tells the chat that the job is lost, and wakes it if it knows wakes | Nothing more, or it goes on with the wait if that has not been ended |
 
 If it has ended a message whose helpers were still at work, their results stay in their own
 sessions and reach nobody.
@@ -652,6 +698,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 | Table, states, clean-up | [`ocean-store/src/session_messages.rs`](../crates/ocean-store/src/session_messages.rs) | `cargo test --locked -p ocean-store --lib session_messages` |
 | Ids, waiting, results, cancel, restarts | [`ocean-daemon/src/session_messages.rs`](../crates/ocean-daemon/src/session_messages.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` |
 | Jobs of a chat | [`ocean-daemon/src/jobs.rs`](../crates/ocean-daemon/src/jobs.rs), [`ocean-store/src/jobs.rs`](../crates/ocean-store/src/jobs.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon jobs::` and `--test jobs` |
+| Waits | [`ocean-runtime/src/jobs/wait.rs`](../crates/ocean-runtime/src/jobs/wait.rs), [`ocean-daemon/src/jobs/waits.rs`](../crates/ocean-daemon/src/jobs/waits.rs) | `cargo test --locked -p ocean-runtime --lib jobs::wait` and `-p ocean-daemon --bin ocean-daemon jobs::tests::waits` |
 | The runner and what a call says | [`ocean-runtime/src/jobs.rs`](../crates/ocean-runtime/src/jobs.rs) | `cargo test --locked -p ocean-runtime --test jobs` |
 | Wakes | [`ocean-daemon/src/wakes.rs`](../crates/ocean-daemon/src/wakes.rs), [`ocean-store/src/wakes.rs`](../crates/ocean-store/src/wakes.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon wakes::` and `-p ocean-store --lib wakes` |
 | Helpers | [`ocean-daemon/src/helpers.rs`](../crates/ocean-daemon/src/helpers.rs), [`ocean-store/src/helpers.rs`](../crates/ocean-store/src/helpers.rs) | `cargo test --locked -p ocean-daemon --bin ocean-daemon helpers::`, `--test helpers` and `-p ocean-store --lib helpers` |

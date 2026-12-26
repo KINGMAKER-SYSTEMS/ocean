@@ -19,8 +19,8 @@ use ocean_runtime::jobs::Folder;
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout};
 
-/// A model that runs the commands which a prompt lists after `RUN`, once, and has
-/// nothing else to say.
+/// A model that makes the calls which a prompt lists after `RUN`, once, and has
+/// nothing else to say. A call is a command, unless it says `what` to wait for.
 #[derive(Default)]
 struct Model {
     ran: HashSet<String>,
@@ -66,7 +66,9 @@ fn reply(model: &mut Model, request: &Value) -> Option<String> {
             let commands: Vec<Value> = serde_json::from_str(&commands).unwrap();
             let calls = commands.into_iter().enumerate().map(|(index, arguments)| {
                 model.calls += 1;
-                let function = json!({"name": "bash", "arguments": arguments.to_string()});
+                let waits = arguments["what"].is_string();
+                let name = if waits { "wait_for" } else { "bash" };
+                let function = json!({"name": name, "arguments": arguments.to_string()});
                 let id = format!("call-{}", model.calls);
                 json!({"index": index, "id": id, "type": "function", "function": function})
             });
@@ -383,6 +385,37 @@ async fn a_chat_goes_on_by_itself_whenever_the_daemon_is_killed() {
     let asked = fixture.hears(&daemon, &chat, &again).await;
     assert_eq!(asked.matches("42-printed").count(), 1, "{asked}");
     assert!(!asked.contains(ocean_core::CONTINUATION_MARKER), "{asked}");
+}
+
+/// The same for what it waits for without a command, whenever that happens.
+#[tokio::test]
+async fn a_wait_survives_every_kill_and_ends_once() {
+    let fixture = Fixture::new().await;
+    let daemon = fixture.daemon().await;
+    let wait = json!([{"what": "line", "target": "log", "pattern": "4[0-9]-printed"}]);
+    let (chat, _) = start_turn(&daemon, &fixture.root, None, wait).await;
+    wait_until_completed(&daemon, &chat).await;
+    assert_eq!(jobs_in(&daemon, &chat, "running").await, 1);
+    drop(daemon);
+    let daemon = fixture.daemon().await;
+    let running = daemon.get("/v1/running").await.unwrap();
+    assert_eq!(running["waits"][0]["chat"], json!(chat));
+    drop(daemon);
+
+    std::fs::write(fixture.root.join("log"), "42-printed\n").unwrap();
+    fixture.model.lock().unwrap().ignores_wakes = true;
+    let daemon = fixture.daemon().await;
+    wait_for("the first wake", async || {
+        fixture.asked().contains("42-printed").then_some(())
+    })
+    .await;
+    drop(daemon);
+    fixture.model.lock().unwrap().ignores_wakes = false;
+    let daemon = fixture.daemon().await;
+    let again = ["check what is already done".to_owned()];
+    let asked = fixture.hears(&daemon, &chat, &again).await;
+    assert_eq!(asked.matches("42-printed").count(), 1, "{asked}");
+    assert_eq!(jobs_in(&daemon, &chat, "ended").await, 1);
 }
 
 /// Its own commands end with their calls, but it goes on with the chat.

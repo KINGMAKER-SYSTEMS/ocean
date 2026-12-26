@@ -214,6 +214,7 @@ impl Fixture {
             started_ms: 0,
             finished_ms: None,
             background: false,
+            wait: None,
         };
         let id = job.id;
         self.store(move |store| {
@@ -702,4 +703,69 @@ async fn a_chat_that_ran_as_an_agent_wakes_as_that_agent() {
     fixture.does_not_wake().await;
     std::fs::remove_dir_all(agents.join("narrow")).unwrap();
     fixture.does_not_wake().await;
+}
+
+/// The model waits, its turn is over with that, and the chat goes on once it has happened.
+#[tokio::test]
+async fn a_chat_that_waits_ends_its_turn_and_goes_on_when_it_has_happened() {
+    let fixture = Fixture::new().await;
+    let file = fixture.dir.path().join("done");
+    let wait = || Answer::Calls("wait_for", json!({ "what": "file", "target": file }));
+    fixture.next(wait());
+    fixture.say(json!({})).await;
+    assert_eq!(fixture.asked(), 1, "nobody asks the model again");
+    assert!(fixture.offered().iter().any(|tool| tool == "wait_for"));
+    let saved = fixture.saved();
+    assert!(saved.contains("Job 1 waits for this"), "{saved}");
+    std::fs::write(&file, "").unwrap();
+    fixture.asked_again(1).await;
+    fixture.is_free().await;
+    let saved = fixture.saved();
+    assert_eq!(saved.matches("kind=\\\"job\\\"").count(), 1, "{saved}");
+    assert!(saved.contains("Nobody wrote this message"), "{saved}");
+    fixture.rests().await;
+    assert_eq!(fixture.asked(), 2);
+
+    // It has happened already, so the turn goes on.
+    fixture.next(wait());
+    fixture.say(json!({})).await;
+    assert_eq!(fixture.asked(), 4);
+}
+
+/// Neither a chat in Zed nor the last wake in a row may end its turn for a wait.
+#[tokio::test]
+async fn a_turn_that_no_wake_would_follow_is_held() {
+    for client in ["acp-zed", "tui"] {
+        let fixture = Fixture::new().await;
+        fixture.say(json!({ "client_type": client })).await;
+        let asked = fixture.asked();
+        let time = json!({ "what": "time", "limit_secs": 1 });
+        if client == "tui" {
+            for _ in 1..MOST_IN_A_ROW {
+                fixture.wake().await;
+            }
+            fixture.next(Answer::Calls("wait_for", time));
+            let asked = fixture.asked();
+            fixture.end(fixture.job().await).await;
+            fixture.asked_again(asked + 1).await;
+        } else {
+            fixture.next(Answer::Calls("wait_for", time));
+            fixture.say(json!({ "client_type": client })).await;
+            fixture.asked_again(asked + 1).await;
+        }
+        fixture.is_free().await;
+        let saved = fixture.saved();
+        assert!(saved.contains("the time is over (after 1 s)"), "{saved}");
+    }
+}
+
+/// A program takes the end of a turn for the end of its work.
+#[tokio::test]
+async fn only_the_chats_of_people_can_wait() {
+    for client in ["factory", "cli", "agentsworld-thread", "leo-voice"] {
+        let fixture = Fixture::new().await;
+        fixture.say(json!({ "client_type": client })).await;
+        let offered = fixture.offered();
+        assert!(!offered.is_empty() && !offered.contains(&"wait_for".into()));
+    }
 }

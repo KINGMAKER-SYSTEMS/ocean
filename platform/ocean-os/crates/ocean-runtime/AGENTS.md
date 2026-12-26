@@ -423,6 +423,12 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
     starts by itself as one way in which the result comes, and tells the model not to
     wait. It must not promise that turn: chats in Zed, and those that were stopped or
     woken too often in a row, get the result with the next message.
+  - `wait.rs` reads the arguments of `wait_for` and looks once whether it has happened. It
+    reads as `read` does and opens nothing but plain files, because a pipe would hold it.
+    `JobHost::wait_for` has the rest. `tools/bash/sleeps.rs` knows a command that begins
+    with a sleep; it becomes something else only when that sleep alone is longer than the
+    call would wait, or sleeping gets slower and uses up wakes. The definition of the tool
+    is in every request, so keep it short.
   - Tests start their own program as the runner (`the_runner`), and stop every job in a
     `Drop`, so that nothing is left when they fail.
 - `src/progress.rs` shows what a tool prints while it runs. The loop calls
@@ -612,7 +618,7 @@ This crate owns the Ocean agent loop and permission-gated tool execution runtime
   `search_tools` or `call_tool`, and the turn has a budget of at least three
   rounds. `tool_discovery` decides for the turn (`Discovery`).
   The request lists `search_tools`, `call_tool` and the permitted `read`, `bash`,
-  `edit`, `write`, `glob`, `grep`, `jobs`, `session_send` and `session_ask` (`essential_tool`), and nothing is ever added: the list and the
+  `edit`, `write`, `glob`, `grep`, `jobs`, `wait_for`, `session_send` and `session_ask` (`essential_tool`), and nothing is ever added: the list and the
   system prompt come before the conversation in what a provider caches.
   - A search ranks deferred tools by name, description, and top-level argument
     keys, from the run's schema snapshot, and returns up to eight matches with

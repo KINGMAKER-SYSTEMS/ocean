@@ -3,13 +3,13 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use ocean_protocol::Message;
-use ocean_runtime::jobs::{Folder, Job, JobHost, Runner};
-use ocean_runtime::SteeringInbox;
+use ocean_runtime::jobs::{Folder, Job, JobHost, Runner, Wait};
+use ocean_runtime::{AgentToolResult, SteeringInbox};
 use tokio_util::sync::CancellationToken;
 
 pub struct Host {
@@ -17,6 +17,9 @@ pub struct Host {
     pub next: AtomicI64,
     pub inbox: Arc<SteeringInbox>,
     pub news: Mutex<Option<Message>>,
+    /// Set when the chat can wait, with whether it goes on by itself.
+    pub woken: OnceLock<bool>,
+    pub waits: Mutex<Vec<Wait>>,
     runner: Runner,
     /// The jobs that went on after their calls.
     detached: Arc<Mutex<Vec<(i64, CancellationToken)>>>,
@@ -29,6 +32,8 @@ impl Host {
             next: AtomicI64::new(1),
             inbox: Arc::default(),
             news: Mutex::default(),
+            woken: OnceLock::new(),
+            waits: Mutex::default(),
             runner,
             detached: Arc::default(),
         })
@@ -89,6 +94,17 @@ impl JobHost for Host {
     }
     async fn stop(&self, _: &str, _: i64) -> Result<String, String> {
         Err("none".into())
+    }
+    fn waits(&self) -> bool {
+        self.woken.get().is_some()
+    }
+    fn goes_on_by_itself(&self) -> bool {
+        self.woken.get() == Some(&true)
+    }
+    async fn wait_for(&self, _: &str, wait: Wait, _: &Path) -> Result<AgentToolResult, String> {
+        let result = AgentToolResult::text(wait.words());
+        self.waits.lock().unwrap().push(wait);
+        Ok(result)
     }
     async fn news(&self) -> Option<Message> {
         self.news.lock().unwrap().take()

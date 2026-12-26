@@ -1,4 +1,5 @@
 use super::*;
+use crate::shell::client::JobWait;
 use crossterm::event::KeyModifiers;
 use ocean_core::{CacheTokens, ContextParts, DiffBase, LineCounts};
 use ratatui::{backend::TestBackend, Terminal};
@@ -367,16 +368,36 @@ fn jobs_show_what_they_run_and_how_they_ended() {
         background,
         started_ms: now - 5 * MINUTE_MS,
         finished_ms,
+        wait: None,
+    };
+    let day = |days| chrono::Local::now().date_naive() + chrono::Duration::days(days);
+    let wait = |days| {
+        let until = day(days).and_hms_opt(23, 59, 0).unwrap();
+        let until = until.and_local_timezone(chrono::Local).unwrap();
+        let until_ms = until.timestamp_millis();
+        Job {
+            command: "wait_for /work/done".into(),
+            wait: Some(JobWait { until_ms }),
+            ..job(4, "running", true, None)
+        }
     };
     let jobs = vec![
+        wait(0),
+        wait(3),
         job(3, "running", false, None),
         job(2, "running", true, None),
         job(1, "ended", true, Some(now - 3 * MINUTE_MS)),
     ];
     let mut open = panel(Topic::Jobs, Answer::Jobs(jobs));
     let rows = screen(&mut open, 130, 40);
+    let of_wait = " ● 4  wait_for /work/done  started 5m ago, until 23:59";
+    let later = day(3).format("%b %-d");
     assert_eq!(
-        rows[1..rows.len() - 1],
+        rows[1..3],
+        [of_wait.into(), format!("{of_wait} on {later}")]
+    );
+    assert_eq!(
+        rows[3..rows.len() - 1],
         [
             " ● 3  make all  started 5m ago, the turn waits for it",
             " ● 2  make all  started 5m ago",
