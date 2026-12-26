@@ -59,8 +59,8 @@ pub(crate) fn run_decision_token(run_id: &str) -> Option<String> {
 /// One thread answer's durable claim on a parked `room_ask` run.
 ///
 /// The claim is taken before the successor is admitted and must always be
-/// settled, even when the posting request's future is dropped mid-way (a
-/// client disconnect cancels the handler at its next await). Settling
+/// settled, even when the work on the answer ends mid-way, as when the
+/// daemon stops. Settling
 /// explicitly with [`AnswerClaim::settle`] reports the admission outcome; a
 /// claim dropped unsettled settles from durable evidence instead, exactly as
 /// restart recovery does: a successor run triggered by this answer closes the

@@ -3043,8 +3043,8 @@ async fn convene(
                 .read(|store| store.parked_room_agent_runs(&key, root))
                 .unwrap_or_default();
             for run in parked {
-                // Held across the admission awaits below: if this request is
-                // dropped mid-way the claim settles on drop, never leaks.
+                // Held across the admission awaits below: if this ends mid-way,
+                // the claim settles on drop, never leaks.
                 let Some(claim) = crate::room_agent_runs::AnswerClaim::take(&state, &run, msg.seq)
                 else {
                     continue;
@@ -11941,7 +11941,7 @@ env = { FIXTURE = "1" }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn p4_answer_claim_settles_when_the_posting_request_is_dropped() {
+    async fn p4_an_answer_resumes_its_run_also_when_nobody_waits_for_the_reply() {
         let _guard = AUTO_CONVENE_ENV_LOCK.lock().await;
         let _env = TestEnvRestore::capture(&[
             "OCEAN_AUTH_FILE",
@@ -12001,13 +12001,13 @@ env = { FIXTURE = "1" }
         .expect("durable run");
         tracker.awaiting_reply("Which colour?", None).unwrap();
         drop(tracker);
-        let parked_id = state
+        let parked = state
             .rooms
             .read(|store| store.parked_room_agent_runs(&key, root))
             .unwrap()
             .pop()
-            .expect("parked run")
-            .run_id;
+            .expect("parked run");
+        let parked_id = parked.run_id.clone();
         let run = |id: &str| {
             state
                 .rooms
@@ -12015,6 +12015,13 @@ env = { FIXTURE = "1" }
                 .unwrap()
                 .unwrap()
         };
+        // An answer whose work ended mid-way leaves the run to the next one.
+        let claim = crate::room_agent_runs::AnswerClaim::take(&state, &parked, root + 1);
+        assert_eq!(run(&parked_id).answer_seq, Some(root + 1));
+        drop(claim);
+        assert!(run(&parked_id).state.is_parked());
+        assert_eq!(run(&parked_id).answer_seq, None);
+
         let reply = |body: &str| {
             room_post_message(
                 State(state.clone()),
@@ -12043,31 +12050,18 @@ env = { FIXTURE = "1" }
             run(&parked_id).answer_seq.is_some(),
             "suspended after the answer claimed the run"
         );
-        // The client disconnects: the handler future is dropped mid-way.
+        // The client disconnects, and a second try of its message would wake nobody.
+        let answer_seq = run(&parked_id).answer_seq;
         drop(post);
         drop(registry);
-        let released = run(&parked_id);
-        assert!(released.state.is_parked(), "{released:?}");
-        assert_eq!(released.answer_seq, None, "the dropped claim is released");
-        assert_eq!(
-            state
-                .rooms
-                .read(|store| store.room_agent_runs(&key, 10))
-                .unwrap()
-                .len(),
-            1,
-            "no successor was started"
-        );
-
-        // The run is claimable again: the next answer resumes it.
-        let (status, body) = reply("blue, again").await;
-        assert_eq!(status, StatusCode::CREATED);
-        let answer_seq = body.0["message"]["seq"].as_u64().unwrap();
-        let closed = run(&parked_id);
-        assert_eq!(closed.state, ocean_core::RoomAgentRunState::Done);
-        assert_eq!(closed.answer_seq, Some(answer_seq));
         let runs = wait_for_runs(&state, &key, 2).await;
-        assert!(runs.iter().any(|r| r.trigger_seq == answer_seq));
+        assert!(runs.iter().any(|r| Some(r.trigger_seq) == answer_seq));
+        let begun = std::time::Instant::now();
+        while run(&parked_id).state != ocean_core::RoomAgentRunState::Done {
+            assert!(begun.elapsed().as_secs() < 30, "{:?}", run(&parked_id));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(run(&parked_id).answer_seq, answer_seq);
     }
 
     #[tokio::test]
