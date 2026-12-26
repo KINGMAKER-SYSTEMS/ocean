@@ -46,7 +46,6 @@ impl AgentRuntime {
             session_id: Uuid::nil(),
             client: None,
             root: root.map(|root| root.to_string_lossy().into_owned()),
-            disk: self.git_projects.clone(),
         };
         let source = NoteSource {
             client: None,

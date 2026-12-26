@@ -440,9 +440,13 @@ async fn start(hook: &HookCommand, payload: &Payload) -> Trial {
 pub async fn run(config: &HooksConfig, payload: &Payload) -> Verdict {
     let mut verdict = Verdict::default();
     let hooks = config.labelled(payload.news.event());
-    let runs = hooks.filter(|(_, hook)| hook.wants(payload));
-    let runs = runs.map(|(label, hook)| async move { (label, hook, start(hook, payload).await) });
-    for (label, hook, trial) in join_all(runs).await {
+    let runs = hooks.map(|(label, hook)| async move {
+        if !hook.wants(payload).await {
+            return None;
+        }
+        Some((label, hook, start(hook, payload).await))
+    });
+    for (label, hook, trial) in join_all(runs).await.into_iter().flatten() {
         verdict.add(label, hook, payload, &trial);
     }
     verdict

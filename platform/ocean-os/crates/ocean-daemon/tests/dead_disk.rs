@@ -1,0 +1,490 @@
+//! The real daemon beside a disk that does not answer: a mount whose program is stopped.
+//! Whoever asks about a folder there hears so in time, everybody else goes on, and the
+//! daemon loses no thread. GitHub's machine has `bindfs` for it; see [`Disk::mount`].
+#![cfg(target_os = "linux")]
+
+mod fixture_daemon;
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use axum::{
+    extract::State, http::header::CONTENT_TYPE, response::IntoResponse, routing::post, Json, Router,
+};
+use fixture_daemon::{fixture_root, start, Daemon};
+use futures::future::join_all;
+use serde_json::{json, Value};
+use tokio::{
+    net::TcpListener,
+    sync::watch,
+    time::{sleep, timeout},
+};
+
+const SILENT: &str = "the disk with this folder does not answer";
+const SILENT_CODE: &str = "folder_does_not_answer";
+/// The first question about a folder waits for ten seconds, and a list of folders for
+/// three.
+const IN_TIME: Duration = Duration::from_secs(20);
+const AT_ONCE: Duration = Duration::from_secs(5);
+
+/// A folder that shows another one through a program, which is stopped to make the disk
+/// silent.
+struct Disk {
+    program: Child,
+    at: PathBuf,
+}
+
+impl Disk {
+    /// `None`, and a loud word, where nobody can mount one. GitHub's machine can, or this
+    /// test would prove nothing.
+    async fn mount(folder: &Path, at: &Path) -> Option<Self> {
+        let mounted = Self::try_mount(folder, at).await;
+        let on_github = std::env::var_os("GITHUB_ACTIONS").is_some();
+        match mounted {
+            Ok(disk) => return Some(disk),
+            Err(why) if on_github => panic!("GitHub's machine has no bindfs: {why}"),
+            Err(why) => eprintln!("NOT TESTED: no disk that can be stopped, {why}"),
+        }
+        None
+    }
+
+    async fn try_mount(folder: &Path, at: &Path) -> Result<Self, String> {
+        // Without the kernel's memory of what was there a second ago.
+        let options = "attr_timeout=0,entry_timeout=0";
+        let mut bindfs = Command::new("bindfs");
+        bindfs.args(["-f", "--no-allow-other", "-o", options]);
+        let bindfs = bindfs.args([folder, at]);
+        let program = bindfs.spawn().map_err(|error| error.to_string())?;
+        let mut disk = Self {
+            program,
+            at: at.to_owned(),
+        };
+        let begun = Instant::now();
+        while fs::read_dir(at).unwrap().next().is_none() {
+            if let Some(ended) = disk.program.try_wait().unwrap() {
+                return Err(format!("bindfs ended with {ended}"));
+            }
+            assert!(begun.elapsed() < IN_TIME, "bindfs shows nothing");
+            sleep(Duration::from_millis(20)).await;
+        }
+        Ok(disk)
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        // SAFETY: the program is a child that nobody waited for yet.
+        unsafe { libc::kill(self.program.id() as libc::pid_t, signal) };
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        self.signal(libc::SIGCONT);
+        let unmount = ["fusermount3", "fusermount"].map(|program| {
+            let mut unmount = Command::new(program);
+            unmount.args(["-u", "-z"]).arg(&self.at).output()
+        });
+        drop(unmount);
+        let _ = self.program.kill();
+        let _ = self.program.wait();
+    }
+}
+
+/// Asks for the tool that the message names, once the disk is silent, and keeps what the
+/// tool said.
+struct Model {
+    may_answer: watch::Receiver<bool>,
+    asked: Mutex<usize>,
+    heard: Mutex<BTreeMap<String, String>>,
+}
+
+fn text(message: &Value) -> String {
+    match &message["content"] {
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        content => content.as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+async fn answer(State(model): State<Arc<Model>>, Json(request): Json<Value>) -> impl IntoResponse {
+    let messages = request["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    let asks = messages.iter().filter(|message| message["role"] == "user");
+    let task = asks.map(text).find_map(|text| {
+        let (_, task) = text.split_once("CALL ")?;
+        let (name, arguments) = task.trim().split_once(' ')?;
+        Some((name.to_owned(), arguments.to_owned()))
+    });
+    let mut choice = json!({"delta": {"content": "done"}, "finish_reason": "stop"});
+    // Ocean asks for a title too, without tools.
+    if let (Some((name, arguments)), true) = (task, request["tools"].is_array()) {
+        if last["role"] == "tool" {
+            model.heard.lock().unwrap().insert(name, text(last));
+        } else {
+            *model.asked.lock().unwrap() += 1;
+            let mut may_answer = model.may_answer.clone();
+            may_answer.wait_for(|may| *may).await.unwrap();
+            let call = json!({
+                "index": 0, "id": "call", "type": "function",
+                "function": {"name": name, "arguments": arguments},
+            });
+            choice = json!({"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"});
+        }
+    }
+    let body = json!({ "choices": [choice] });
+    let body = format!("data: {body}\n\ndata: [DONE]\n\n");
+    ([(CONTENT_TYPE, "text/event-stream")], body)
+}
+
+struct Lab {
+    root: PathBuf,
+    daemon: Daemon,
+    model_url: String,
+    key: String,
+}
+
+type Reply = (u16, Value);
+
+impl Lab {
+    async fn start(root: &Path, model_url: &str) -> Daemon {
+        let profile = json!([{
+            "name": "work", "adapter_id": "adapter", "executable": "/bin/cat",
+            "cwd": root.join("dead/work"), "operation": "launch", "target": {"program": "x"},
+        }]);
+        start(root, |command| {
+            command
+                .env("OCEAN_MODEL", "glm/glm-5.4")
+                .env("OCEAN_PROVIDER_FALLBACK", "glm/glm-5.4")
+                .env("OCEAN_GLM_API_KEY", "fixture-key")
+                .env("OCEAN_GLM_BASE_URL", model_url)
+                .env("OCEAN_AGENTS_DIR", root.join("agents"))
+                .env("OCEAN_DAP_PROFILES", profile.to_string())
+                .env("OCEAN_YOLO", "1")
+                .env("OCEAN_SHUTDOWN_GRACE_SECS", "1")
+                .env_remove("OCEAN_LONGHOUSE_MODE");
+        })
+        .await
+    }
+
+    async fn ask(&self, method: &str, path: &str, body: Value) -> Reply {
+        let url = format!("{}{path}", self.daemon.base);
+        let request = self.daemon.client.request(method.parse().unwrap(), url);
+        let request = request.header("x-ocean-operator", &self.key);
+        let request = match body {
+            Value::Null => request,
+            body => request.json(&body),
+        };
+        let reply = request.timeout(IN_TIME).send().await;
+        let reply = reply.unwrap_or_else(|error| panic!("{method} {path}: {error}"));
+        let (status, body) = (reply.status().as_u16(), reply.text().await.unwrap());
+        let body = serde_json::from_str(&body).unwrap_or(Value::String(body));
+        (status, body)
+    }
+
+    async fn made(&self, path: &str, body: Value) -> Value {
+        let (status, made) = self.ask("POST", path, body).await;
+        assert!((200..300).contains(&status), "{path}: {status} {made}");
+        made
+    }
+
+    fn at(&self, folder: &str) -> String {
+        self.root.join(folder).display().to_string()
+    }
+
+    /// Begin a turn that calls a tool, and return its chat.
+    async fn turn(&self, folder: &str, prompt: &str) -> String {
+        let turn = json!({"prompt": prompt, "cwd": self.at(folder), "client_type": "test"});
+        let turn = self.made("/v1/agent/turns", turn).await;
+        turn["session_id"].as_str().unwrap().to_owned()
+    }
+
+    async fn wait_for(&self, what: &str, limit: Duration, is_so: impl AsyncFn() -> bool) {
+        let wait = async {
+            while !is_so().await {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let waited = timeout(limit, wait).await;
+        waited.unwrap_or_else(|_| panic!("timed out waiting until {what}"));
+    }
+
+    async fn completes(&self, chat: &str, limit: Duration) {
+        let path = format!("/v1/sessions/{chat}");
+        let is_done = async || {
+            let (_, detail) = self.ask("GET", &path, Value::Null).await;
+            detail["session"]["last_turn_status"] == "completed"
+        };
+        self.wait_for("a turn is done", limit, is_done).await;
+    }
+
+    /// Whoever only asks how the daemon is waits for nobody.
+    async fn is_well(&self) {
+        let begun = Instant::now();
+        assert_eq!(self.ask("GET", "/health", Value::Null).await.0, 200);
+        assert!(begun.elapsed() < AT_ONCE, "{:?}", begun.elapsed());
+    }
+
+    /// The threads of the daemon that wait for the disk, by what they are called.
+    fn lost_threads(&self) -> Vec<String> {
+        let tasks = fs::read_dir(format!("/proc/{}/task", self.daemon.id())).unwrap();
+        let tasks = tasks.map(|task| task.unwrap().path());
+        let read = |task: &Path, file: &str| fs::read_to_string(task.join(file));
+        let waiting = tasks.filter(|task| {
+            let place = read(task, "wchan").unwrap_or_default();
+            place.contains("request_wait_answer")
+        });
+        let names = waiting.filter_map(|task| read(&task, "comm").ok());
+        names.map(|name| name.trim().to_owned()).collect()
+    }
+}
+
+/// A repository with what Ocean looks for in a project.
+fn project(folder: &Path) {
+    let script = "mkdir -p src .claude/commands && echo 'fn main() {}' > src/lib.rs && \
+                  echo '[package]' > Cargo.toml && echo 'Be good.' > AGENTS.md && \
+                  echo 'Say hello.' > .claude/commands/hello.md && git init -q -b main && \
+                  git remote add origin https://github.com/example/example && git add . && \
+                  git -c user.name=a -c user.email=a@b.invalid commit -qm x";
+    fs::create_dir(folder).unwrap();
+    let mut make = Command::new("sh");
+    let made = make.args(["-c", script]).current_dir(folder).status();
+    assert!(made.unwrap().success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_waits_for_ever_for_a_disk_that_does_not_answer() {
+    let home = tempfile::tempdir().unwrap();
+    let root = fixture_root(&home);
+    for folder in ["real", "dead", "agents/helper"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for folder in ["real/work", "real/other", "healthy"] {
+        project(&root.join(folder));
+    }
+    fs::write(root.join("agents/helper/agent.toml"), "").unwrap();
+    let work = root.join("dead/work");
+    // The settings of every turn name it, also those of a turn that works elsewhere.
+    let trust = format!("[[project_compatibility]]\nroot = {work:?}\nsources = [\"claude\"]\n");
+    fs::write(root.join("config/ocean.toml"), trust).unwrap();
+    let Some(disk) = Disk::mount(&root.join("real"), &root.join("dead")).await else {
+        return;
+    };
+
+    let (tell, may_answer) = watch::channel(false);
+    let model = Arc::new(Model {
+        may_answer,
+        asked: Mutex::default(),
+        heard: Mutex::default(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let app = Router::new().route("/v1/chat/completions", post(answer));
+    let app = app.with_state(model.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let daemon = Lab::start(&root, &model_url).await;
+    let key = fs::read_to_string(root.join("config/operator.key")).unwrap();
+    let mut lab = Lab {
+        root,
+        daemon,
+        model_url,
+        key: key.trim().to_owned(),
+    };
+
+    let chat = lab.turn("dead/work", "Hello.").await;
+    lab.completes(&chat, IN_TIME).await;
+    let made = json!({"name": "work", "workspace_root": lab.at("dead/work")});
+    let made = lab.made("/v1/projects", made).await;
+    let project = made["project"]["id"].as_str().unwrap().to_owned();
+    let rooms = "/v1/rooms/persistent";
+    lab.made(rooms, json!({"key": "den", "name": "Den"})).await;
+    let resources = format!("{rooms}/den/resources");
+    let joined = format!("{rooms}/den/participants");
+    let joined = lab.made(&joined, json!({"kind": "human"})).await;
+    let me = &joined["room"]["participants"][0]["id"];
+    let agents = format!("{rooms}/den/agents");
+    let helper = json!({"owner_member_id": me, "agent_package_id": "helper"});
+    lab.made(&format!("{agents}/bootstrap"), helper).await;
+    let decision = || uuid::Uuid::new_v4().to_string();
+    let helper = json!({
+        "agent_member_id": "helper", "agent_package_id": "helper", "owner_member_id": me,
+        "decision_id": decision(), "activation_policy": "mention",
+        "context_policy": "invocation_only", "memory_scope": "none",
+        "room_capability_grants": [],
+    });
+    lab.made(&agents, helper).await;
+    let shared = json!({
+        "decision_id": decision(), "display_name": "Work", "local_root": lab.at("dead/work"),
+        "access_mode": "read", "authorized_agent_member_ids": ["helper"],
+    });
+    let shared = lab.made(&resources, shared).await;
+    let shared = shared["resource"]["resource_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Each of these is at the model when the disk goes silent.
+    let tools = [
+        "read {\"path\": \"src/lib.rs\"}",
+        "grep {\"pattern\": \"main\"}",
+        "bash {\"command\": \"echo hello\"}",
+        "write {\"path\": \"new\", \"content\": \"x\"}",
+    ];
+    let turns = tools.map(|tool| format!("CALL {tool}"));
+    let turns = join_all(turns.iter().map(|call| lab.turn("dead/work", call))).await;
+    // A thread that nobody gets back: the pipe has no other end.
+    let pipe = lab.root.join("healthy/pipe");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    let all_ask = async || *model.asked.lock().unwrap() == tools.len();
+    lab.wait_for("all turns ask the model", IN_TIME, all_ask)
+        .await;
+    disk.signal(libc::SIGSTOP);
+    tell.send_replace(true);
+
+    let dead = lab.at("dead/work");
+    let new = lab.at("dead/new");
+    let cwd = |path: &str| format!("{path}?cwd={dead}");
+    let of_chat = |path: &str| format!("/v1/sessions/{chat}/{path}");
+    let of_shared = |path: &str| format!("{resources}/{shared}/{path}");
+    let brief = json!({"prompt": "hello", "query": "hello", "role": "reader", "cwd": dead});
+    let look = json!({"agent_member_id": "helper", "path": "."});
+    let command = json!({"root": dead, "name": "hello", "arguments": ""});
+    let command = json!({"prompt": "", "cwd": dead, "project_command": command});
+    let below = format!("{dead}/src");
+    let below = json!({"prompt": "Hello.", "cwd": below, "project_id": project});
+    let debug = json!({"profile": "work"});
+    let trust = json!({"root": dead, "sources": ["codex"]});
+    let made = json!({"name": "new", "workspace_root": new});
+    let source = json!({"kind": "local-path", "path": dead});
+    let install = json!({"expected_state_revision": 0, "source": source});
+    let github = format!("/v1/repo/github/{project}/commits");
+    let none = Value::Null;
+    // Who asks, and the status and the word of the answer.
+    let questions = [
+        ("GET", cwd("/v1/agent/project-commands"), &none, 503, SILENT),
+        ("GET", cwd("/v1/agent/rules"), &none, 503, SILENT),
+        ("GET", cwd("/v1/agent/handoff"), &none, 503, SILENT),
+        ("GET", cwd("/v1/lsp"), &none, 503, SILENT),
+        ("GET", of_chat("diff"), &none, 503, SILENT),
+        ("GET", of_chat("changes"), &none, 200, SILENT),
+        ("POST", of_chat("handoff"), &json!({}), 503, SILENT),
+        (
+            "GET",
+            format!("/v1/fs/dirs?path={dead}"),
+            &none,
+            503,
+            SILENT,
+        ),
+        (
+            "GET",
+            format!("/v1/fs/file?path={dead}/AGENTS.md"),
+            &none,
+            503,
+            SILENT,
+        ),
+        // Another disk can begin below a folder that answers.
+        (
+            "GET",
+            format!("/v1/fs/dirs?path={}", lab.at("")),
+            &none,
+            200,
+            "dead",
+        ),
+        ("GET", github, &none, 503, SILENT_CODE),
+        ("GET", "/v1/projects".into(), &none, 200, "work"),
+        ("GET", cwd("/v1/agent/sessions"), &none, 200, &chat),
+        ("POST", "/v1/projects".into(), &made, 503, SILENT),
+        (
+            "POST",
+            "/v1/agent/rules/trust".into(),
+            &trust,
+            503,
+            SILENT_CODE,
+        ),
+        (
+            "POST",
+            "/v1/extensions/install".into(),
+            &install,
+            503,
+            SILENT_CODE,
+        ),
+        ("POST", "/v1/agent/turns".into(), &command, 400, SILENT),
+        // It begins, and waits.
+        ("POST", "/v1/agent/turns".into(), &below, 202, "running"),
+        ("POST", "/v1/debug/launch".into(), &debug, 503, SILENT_CODE),
+        ("POST", "/v1/skills/query".into(), &brief, 200, SILENT),
+        ("POST", "/v1/longhouse/prepare".into(), &brief, 200, SILENT),
+        ("POST", "/v1/longhouse/inspect".into(), &brief, 200, SILENT),
+        ("POST", "/v1/workflows/prepare".into(), &brief, 200, SILENT),
+        ("POST", "/v1/subagents/spec".into(), &brief, 200, "reader"),
+        ("POST", of_shared("list"), &look, 200, SILENT_CODE),
+        ("POST", of_shared("read"), &look, 200, SILENT_CODE),
+    ];
+    let own = &lab;
+    let asked = questions
+        .iter()
+        .map(|(method, path, body, status, word)| async move {
+            let (said, answer) = own.ask(method, path, (*body).clone()).await;
+            let has_word = answer.to_string().contains(word);
+            let is_right = said == *status && has_word;
+            (!is_right).then(|| format!("{method} {path}: {said} {answer}"))
+        });
+    let beside = async {
+        for _ in 0..8 {
+            lab.is_well().await;
+            sleep(Duration::from_millis(500)).await;
+        }
+        let begun = Instant::now();
+        let healthy = lab.turn("healthy", "Hello.").await;
+        lab.completes(&healthy, AT_ONCE).await;
+        assert!(begun.elapsed() < AT_ONCE, "{:?}", begun.elapsed());
+    };
+    let (wrong, ()) = tokio::join!(join_all(asked), beside);
+    let wrong: Vec<_> = wrong.into_iter().flatten().collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    for turn in &turns {
+        lab.completes(turn, IN_TIME).await;
+    }
+    let heard = model.heard.lock().unwrap().clone();
+    assert_eq!(heard.len(), tools.len());
+    for (tool, said) in &heard {
+        assert!(said.contains(SILENT), "{tool}: {said}");
+    }
+
+    // A turn that begins now waits for the disk and holds up nobody.
+    let begun = Instant::now();
+    let waiting = lab.turn("dead/work", "Hello.").await;
+    assert!(begun.elapsed() < AT_ONCE, "{:?}", begun.elapsed());
+    let lost = lab.lost_threads();
+    let is_asking = |name: &String| name.starts_with("ocean-folder");
+    assert!(!lost.is_empty() && lost.iter().all(is_asking), "{lost:?}");
+    println!("{} threads wait for the disk", lost.len());
+
+    // Threads that nobody gets back do not hold up the end, nor the disk the next start.
+    lab.turn("healthy", "CALL read {\"path\": \"pipe\"}").await;
+    let is_asked = async || *model.asked.lock().unwrap() > tools.len();
+    lab.wait_for("the last turn asks the model", IN_TIME, is_asked)
+        .await;
+    let begun = Instant::now();
+    lab.daemon.stop().await;
+    assert!(begun.elapsed() < IN_TIME, "{:?}", begun.elapsed());
+    let begun = Instant::now();
+    lab.daemon = Lab::start(&lab.root, &lab.model_url).await;
+    assert!(begun.elapsed() < IN_TIME, "{:?}", begun.elapsed());
+    lab.is_well().await;
+
+    disk.signal(libc::SIGCONT);
+    let detail = format!("/v1/sessions/{waiting}");
+    let is_there = async || lab.ask("GET", &detail, Value::Null).await.0 == 200;
+    lab.wait_for("the chat is there", IN_TIME, is_there).await;
+    let (status, _) = lab.ask("GET", &cwd("/v1/agent/rules"), Value::Null).await;
+    assert_eq!(status, 200, "the disk answers again");
+}

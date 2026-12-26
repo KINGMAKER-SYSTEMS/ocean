@@ -1,0 +1,8 @@
+time:      [22:32] [12-25-26]
+agent:     [claude] [claude-opus-5-6]
+worktree:  feat/turns-wait-for-their-disk
+type:      [bug-report]
+area:      [backend]
+
+One room whose folder was on a disk that did not answer could stop every room: starting its agent looked at the folder while it held a reader of the room database, sharing such a folder held the only writer, and giving a room such a folder took an async thread along. Now nothing looks at a folder while it holds the database. The room says which folders it names, and `ocean_spawn::folder` asks the disk outside, for ten seconds at most. Without an answer the agent is refused instead of waiting: a waiting turn would keep one of the few that run at once, every mention would add another, and the refusal is something that a schedule and a parked question already know how to go on from. The room reads one sentence, "helper cannot work: the disk with its folder does not answer.", and creating, changing and sharing answer 400 `folder_does_not_answer`. A turn that runs when its disk goes away goes on like any other, and its watcher compares what the room stored apart from the disk, so a grant that was taken back, a cancel and a shutdown still end it. A folder that was taken back while its disk woke up gets no turn, and a decision to share a folder stays open until the disk answers and is used up once. Measured with the real daemon beside a stopped mount: after 20 refused starts, a mention, and eight requests at once for each of the three routes, rooms, messages, `/health` and a turn elsewhere all answer at once, and only three threads that may be lost wait for the disk.
+_________________________________________________________________________________
