@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use axum::{routing::get, Router};
 use ocean_agent::dead_disk::DeadDisk;
+use ocean_spawn::folder::look_at;
 use tokio::net::TcpListener;
 
 use super::*;
@@ -116,6 +117,7 @@ async fn a_wait_goes_on_when_its_disk_answers_again() {
     let refused = fixture.wait(&turn, args.clone()).await.unwrap_err();
     assert!(refused.contains("does not answer"), "{refused}");
     drop(silence);
+    assert!(look_at(&folder).await.is_some());
 
     let number = fixture.waits(&turn, args).await;
     let silence = DeadDisk::with("/wait-silent");
