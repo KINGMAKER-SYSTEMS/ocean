@@ -507,6 +507,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_table_from_before_waits_keeps_its_jobs_and_takes_waits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rooms.db");
+        let store = SessionMessageStore::open(&path).unwrap();
+        let job = create(&store, 1, None);
+        let older = "ALTER TABLE jobs DROP COLUMN wait";
+        store.conn.execute(older, []).unwrap();
+        drop(store);
+
+        let store = SessionMessageStore::open(&path).unwrap();
+        assert_eq!(store.job(job.number).unwrap(), Some(job));
+        let mut wait = Job {
+            wait: Some("{}".into()),
+            ..new(2, None)
+        };
+        wait.number = store.create_job(&wait, 64).unwrap().unwrap();
+        assert_eq!(store.job(wait.number).unwrap(), Some(wait));
+    }
+
     /// An update was taken back while a job ran, and came again. The chat is woken for the
     /// job all the same, and only once.
     #[test]
