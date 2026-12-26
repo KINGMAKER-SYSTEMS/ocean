@@ -3,12 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context as _};
+use futures::future::join_all;
+use ocean_spawn::folder::look_in_time;
 use regex::Regex;
 
 use crate::{
     home_path,
     payload::{About, Payload},
-    HookCommand,
+    HookCommand, OnFailure,
 };
 
 /// One entry of `match`, read as Claude Code reads a matcher.
@@ -63,7 +65,7 @@ pub(crate) fn check(patterns: &[String], known: Option<&[&str]>) -> anyhow::Resu
 
 impl HookCommand {
     /// Whether it runs for this.
-    pub fn wants(&self, payload: &Payload) -> bool {
+    pub async fn wants(&self, payload: &Payload) -> bool {
         let subjects = payload.news.subjects();
         let fits = |pattern: &String| {
             // One that cannot be read was refused with the settings.
@@ -71,24 +73,34 @@ impl HookCommand {
                 subjects.iter().any(|name| pattern.fits(name))
             })
         };
-        self.covers(&payload.about)
-            && (self.matches.is_empty() || self.matches.iter().any(fits))
+        (self.matches.is_empty() || self.matches.iter().any(fits))
             && payload.news.lasted(self.min_secs)
+            && self.covers(&payload.about).await
     }
 
     /// Whether it is for this chat, whatever happens in it.
-    pub fn covers(&self, about: &About) -> bool {
+    pub async fn covers(&self, about: &About) -> bool {
         self.enabled
             && (self.kinds.is_empty() || self.kinds.contains(&about.kind))
-            && (self.projects.is_empty() || self.projects.iter().any(|it| holds(it, &about.cwd)))
+            && (self.projects.is_empty() || self.has_project(Path::new(&about.cwd)).await)
     }
-}
 
-/// Whether `cwd` is the folder `project` or inside of it, also through a link.
-fn holds(project: &str, cwd: &str) -> bool {
-    let spellings = |path: PathBuf| [path.canonicalize().ok(), Some(path)];
-    let projects = home_path(project).ok().map(spellings);
-    let projects: Vec<_> = projects.into_iter().flatten().flatten().collect();
-    let mut folders = spellings(Path::new(cwd).to_owned()).into_iter().flatten();
-    folders.any(|cwd| projects.iter().any(|project| cwd.starts_with(project)))
+    /// Whether `cwd` is one of `projects` or inside of one, also through a link.
+    async fn has_project(&self, cwd: &Path) -> bool {
+        let projects = self.projects.iter().filter_map(|it| home_path(it).ok());
+        let mut projects: Vec<PathBuf> = projects.collect();
+        let holds =
+            |projects: &[PathBuf], cwd: &Path| projects.iter().any(|it| cwd.starts_with(it));
+        if holds(&projects, cwd) {
+            return true;
+        }
+        let Ok(real) = look_in_time(cwd).await else {
+            // Nobody can tell. A hook that has to check something is not left out for that.
+            return self.on_failure == OnFailure::Block;
+        };
+        let looks = projects.iter().map(|project| look_in_time(project));
+        let without_links = join_all(looks).await;
+        projects.extend(without_links.into_iter().flatten().flatten());
+        holds(&projects, cwd) || real.is_some_and(|real| holds(&projects, &real))
+    }
 }

@@ -10,7 +10,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::walk_control::{WalkControl, WALK_BUDGET};
-use crate::tools::path::resolve_against_cwd;
+use crate::tools::path::{places, resolve_against_cwd};
 use crate::types::{AgentTool, AgentToolResult};
 
 /// Files larger than this are skipped entirely (almost certainly generated or
@@ -73,6 +73,9 @@ impl GrepTool {
 
 #[async_trait]
 impl AgentTool for GrepTool {
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        places(self.cwd.as_deref(), args["path"].as_str())
+    }
     fn name(&self) -> &str {
         "grep"
     }

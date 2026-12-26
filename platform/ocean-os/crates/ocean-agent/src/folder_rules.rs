@@ -19,6 +19,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use futures::future::join_all;
 use ignore::{
     gitignore::{Gitignore, GitignoreBuilder},
     Match,
@@ -26,6 +27,7 @@ use ignore::{
 use ocean_core::SessionToolContext;
 use ocean_protocol::{Content, Message, RUNTIME_NOTE_PREFIX};
 use ocean_runtime::round_listener::RoundListener;
+use ocean_spawn::folder::{look_in_time, read_in};
 
 use crate::{
     config::ProjectCompatibility,
@@ -84,10 +86,12 @@ impl FolderRules {
 #[async_trait]
 impl RoundListener for FolderRules {
     async fn note(&self, history: &[Message]) -> Option<String> {
-        let (rules, seen) = (self.clone(), Seen::in_history(history, &self.cwd));
-        // A slow disk must not hold up the other turns.
-        let note = tokio::task::spawn_blocking(move || rules.note_after(&seen));
-        note.await.ok()?
+        let mut seen = Seen::in_history(history, &self.cwd);
+        seen.forget_silent_disks(&self.cwd).await;
+        let rules = self.clone();
+        read_in(&self.cwd, move || rules.note_after(&seen))
+            .await
+            .ok()?
     }
 }
 
@@ -129,6 +133,24 @@ impl Seen {
             }
         }
         Self { files, lines }
+    }
+
+    /// A file that was used can be on another disk, and stays in the history when that does
+    /// not answer any more.
+    async fn forget_silent_disks(&mut self, cwd: &Path) {
+        let is_elsewhere = |file: &&PathBuf| {
+            let inside = file.strip_prefix(cwd).ok();
+            inside.is_none_or(|rest| rest.components().any(|part| part == Component::ParentDir))
+        };
+        let elsewhere = self.files.iter().filter(is_elsewhere);
+        let folders: HashSet<_> = elsewhere.filter_map(|file| file.parent()).collect();
+        let looks = folders.into_iter().map(|folder| async move {
+            let look = look_in_time(folder).await;
+            look.is_err().then(|| folder.to_owned())
+        });
+        let silent: HashSet<_> = join_all(looks).await.into_iter().flatten().collect();
+        let is_heard = |file: &PathBuf| file.parent().is_none_or(|it| !silent.contains(it));
+        self.files.retain(is_heard);
     }
 
     /// Whether every line of `text` ends a line seen so far. A tool can put a line

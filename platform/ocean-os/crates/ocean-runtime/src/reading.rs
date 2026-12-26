@@ -4,7 +4,7 @@
 //! it. Whether it may also change files is still to be decided. Until then this is the
 //! one place that says what it may use, and [`only`] holds every turn of it to that.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -88,6 +88,9 @@ impl ReadingShell {
 
 #[async_trait]
 impl AgentTool for ReadingShell {
+    fn places(&self, args: &Value) -> Vec<PathBuf> {
+        self.shell.places(args)
+    }
     fn name(&self) -> &str {
         self.shell.name()
     }

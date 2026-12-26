@@ -19,6 +19,7 @@ use axum::{
     Json,
 };
 use ocean_extension::validate_extension_id;
+use ocean_spawn::folder::look_in_time;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::json;
 use tokio_util::task::TaskTracker;
@@ -31,6 +32,7 @@ use crate::{
         ServiceActivity, TrustRequest, TrustResult,
     },
     extension_service::{ActivationReset, ExtensionSupervisor, SupervisorReconcile},
+    room_resources::FOLDER_DOES_NOT_ANSWER,
     AppState,
 };
 
@@ -163,6 +165,10 @@ async fn from_source(
     let Source::LocalPath { path } = source else {
         return Err(Refusal::before("git_connection_pinning_unavailable"));
     };
+    // Few can be copied at once, and one that never ends keeps its place.
+    if look_in_time(path.as_ref()).await.is_err() {
+        return Err(Refusal::before(FOLDER_DOES_NOT_ANSWER));
+    }
     let changes = state.extension_changes.clone();
     tracked(&changes, async move {
         let package = on_writer(&state, move |writer| writer.acquire_local(&path)).await?;

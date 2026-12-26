@@ -178,6 +178,25 @@ async fn a_registered_folder_inside_a_repository_still_owns_its_chats() {
     }
 }
 
+/// An external disk may need five seconds to wake up. Until then nobody can tell whose
+/// folder it is, and then everybody can.
+#[tokio::test]
+async fn a_disk_that_wakes_up_does_not_change_whose_folder_it_is() {
+    let _git = process_env_guard_async().await;
+    let temp = tempfile::tempdir().unwrap();
+    let state = crate::tests::fake_convene_state(&temp);
+    let folder = chat_in_repository(&state, &temp.path().join("app"));
+    let new = json!({ "name": "app", "workspace_root": folder });
+    let (_, created) = send(&state, "POST", "/v1/projects", new).await;
+    let other = temp.path().join("waking-scope");
+    std::fs::create_dir(&other).unwrap();
+    let _disk = DeadDisk::waking("/waking-scope", std::time::Duration::from_secs(5));
+    let id = &created["project"]["id"];
+    let chat = json!({ "workspace_root": other, "project_id": id });
+    let (status, answer) = send(&state, "POST", "/v1/agent/sessions", chat).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+}
+
 /// Nobody asks Git or the folder itself for the branch of a project whose disk does not
 /// answer: whoever does that waits for ever, and with the daemon's threads the daemon.
 #[tokio::test]

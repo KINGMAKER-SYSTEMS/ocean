@@ -154,7 +154,7 @@ async fn recovery_keeps_files_and_links_with_a_leftover_name() {
 #[test]
 fn daemon_main_awaits_the_extension_host_before_serving() {
     let source = include_str!("../main.rs");
-    let body = &source[source.find("#[tokio::main]").expect("daemon main")..];
+    let body = &source[source.find("async fn run()").expect("daemon main")..];
     let lines: Vec<&str> = body
         .lines()
         .filter(|line| {
