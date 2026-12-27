@@ -166,6 +166,13 @@ rayon = "1.12"
 libc = "0.2"
 windows-sys = "0.61"
 
+# Keep development builds and test binaries within the hosted runner's disk
+# budget. Retain source locations in backtraces without full variable/type
+# debug information or incremental caches. The test profile inherits dev.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
 # ocean-hands checks thousands of texts against its safety rules. Its tests take
 # three times as long when these are not optimised.
 [profile.dev.package.ocean-hands]
