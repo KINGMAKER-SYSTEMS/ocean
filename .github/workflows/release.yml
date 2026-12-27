@@ -61,7 +61,7 @@ jobs:
             echo "error: release tags must be stable vMAJOR.MINOR.PATCH" >&2
             exit 64
           fi
-          git fetch --no-tags origin main:refs/remotes/origin/main
+          # The checkout above fetched every branch and keeps no login, so nothing is fetched here.
           if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
             echo "error: release tag commit is not contained in origin/main" >&2
             exit 64
