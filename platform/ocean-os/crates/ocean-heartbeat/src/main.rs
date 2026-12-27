@@ -807,9 +807,20 @@ fn init_config(path: &Path, cwd: &Path, id: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, toml::to_string_pretty(&cfg)?)?;
+    let mut sample = toml::to_string_pretty(&cfg)?;
+    sample.push_str(&init_sample_optional_keys());
+    fs::write(path, sample)?;
     eprintln!("wrote {}", path.display());
     Ok(())
+}
+
+/// Trailing comments in the starter TOML so the sample mentions the optional
+/// `agent`/`max_turns` keys even though `init` leaves them unset (follow-up to #1605).
+fn init_sample_optional_keys() -> String {
+    "# Optional keys; omit both to keep the daemon defaults.\n\
+     # agent = \"czar\"    # named folder-as-agent to run the turn under\n\
+     # max_turns = 200    # per-turn cap on provider model rounds\n"
+        .into()
 }
 
 fn print_launchd(
@@ -1011,6 +1022,19 @@ mod tests {
         assert_eq!(body["agent"], "czar-antigravity");
         assert_eq!(body["max_turns"], 5);
         assert_eq!(body["session_id"], "s-9");
+    }
+
+    #[test]
+    fn init_sample_mentions_agent_and_max_turns_and_still_parses() {
+        let path = temporary_path("init-sample");
+        init_config(&path, &PathBuf::from("/"), "unit").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("agent"));
+        assert!(text.contains("max_turns"));
+        let cfg: RoutineConfig = toml::from_str(&text).unwrap();
+        assert_eq!(cfg.agent, None);
+        assert_eq!(cfg.max_turns, None);
+        fs::remove_file(&path).ok();
     }
 
     #[test]
