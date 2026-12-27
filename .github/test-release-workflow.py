@@ -48,7 +48,8 @@ require(
     "release asset paths are repository-root-relative",
 )
 require("RELEASE_TAG_RULESET_ID:" in source and "OCEAN_RELEASE_TAG_RULESET_ID" in source, "tag policy uses provisioned repository variable")
-require("curl --fail --location --proto" in source, "public ruleset reads avoid elevated workflow token scope")
+require('gh api "repos/$GITHUB_REPOSITORY/rulesets/$RELEASE_TAG_RULESET_ID"' in source, "the ruleset read works in a private repository")
+require("git fetch" not in source, "no job fetches without the login that the checkout removed")
 require(
     "ruleset.bypass_actors != null && ruleset.bypass_actors.length !== 0" in source,
     "returned bypass metadata fails closed",

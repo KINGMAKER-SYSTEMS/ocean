@@ -539,10 +539,10 @@ jobs:
           set -euo pipefail
           [[ "$RELEASE_TAG_RULESET_ID" =~ ^[0-9]+$ ]]
           echo "verifying required ruleset '$RELEASE_TAG_RULESET_NAME' (id $RELEASE_TAG_RULESET_ID)"
+          # With this job's own token: without one, a private repository answers 404.
           # JavaScript template literals below must not expand in the shell.
           # shellcheck disable=SC2016
-          curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/rulesets/$RELEASE_TAG_RULESET_ID" | node -e '
+          gh api "repos/$GITHUB_REPOSITORY/rulesets/$RELEASE_TAG_RULESET_ID" | node -e '
             let input = "";
             process.stdin.setEncoding("utf8");
             process.stdin.on("data", chunk => input += chunk);
@@ -557,7 +557,7 @@ jobs:
               if (ruleset.name !== requiredName) throw new Error(`required ruleset id ${requiredId} was renamed`);
               if (ruleset.target !== "tag") throw new Error("release ruleset target is not tag");
               if (ruleset.enforcement !== "active") throw new Error("release ruleset is not active");
-              // Public ruleset reads intentionally omit bypass metadata.
+              // A read without write access to rulesets omits bypass metadata.
               // Provisioning is verified with maintainer authority; if GitHub
               // returns these fields to this token, reject any bypass.
               if (ruleset.bypass_actors != null && ruleset.bypass_actors.length !== 0) {
@@ -575,8 +575,8 @@ jobs:
             });
           '
 
-          # GitHub omits bypass actors and current-user bypass capability from
-          # public reads, so those are verified during ruleset provisioning.
+          # GitHub can omit bypass actors and current-user bypass capability from
+          # this read, so those are verified during ruleset provisioning.
           read -r object_type object_sha < <(
             gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" \
               --jq '.object.type + " " + .object.sha'
