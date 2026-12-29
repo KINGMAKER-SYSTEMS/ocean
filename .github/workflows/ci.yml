@@ -99,6 +99,15 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # A private repository gets a smaller machine, and the tests of these packages
+      # do not fit beside the Android, .NET and CodeQL tools that nothing here uses.
+      - &space
+        name: Make room on the disk
+        working-directory: /
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
       - &rust
         uses: dtolnay/rust-toolchain@1.97.0
       # Only main saves a cache. Each pull request's own copy filled the
@@ -145,6 +154,7 @@ jobs:
     defaults: *platform
     steps:
       - *checkout
+      - *space
       - *rust
       - *platform-cache
       - *sandbox
@@ -181,6 +191,7 @@ jobs:
     defaults: *platform
     steps:
       - *checkout
+      - *space
       - uses: dtolnay/rust-toolchain@1.97.0
         with:
           components: clippy
