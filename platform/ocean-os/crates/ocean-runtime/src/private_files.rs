@@ -41,6 +41,18 @@ pub(crate) fn resolve_lossy(path: &Path, mut visit: impl FnMut(&Path)) -> PathBu
     resolved
 }
 
+/// Where `path` ends up when a symlink is passed through on the way, even if
+/// the last target is missing. `None` when no link is involved, so a plain
+/// missing path stays plain.
+pub fn link_destination(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    let mut linked = false;
+    let resolved = resolve_lossy(&path, |step| {
+        linked |= std::fs::symlink_metadata(step).is_ok_and(|m| m.file_type().is_symlink());
+    });
+    linked.then_some(resolved)
+}
+
 /// True when `path` starts with every component of `folder`, ignoring case.
 pub fn is_within(path: &Path, folder: &Path) -> bool {
     let mut parts = path.components();

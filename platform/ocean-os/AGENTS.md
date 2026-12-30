@@ -58,6 +58,7 @@ Use `crates/AGENTS.md` for all current workspace packages, ownership exclusions,
   commit, remaining command, and blocker; never describe the feature as shipped.
 - The Chromium browser backend is quarantined behind the default-off `legacy-chromium` feature (details and validation in `crates/AGENTS.md`) pending the OceanWebKit browser host; default builds must compile no chromiumoxide and must never launch or probe a browser.
 - Declared minimum supported Rust is 1.88. Do not lower it without pinning the resolved dependency graph and proving every supported feature; run targeted compatibility checks when changing that contract.
+- Routine development and test builds retain line-table debug information for backtraces and disable incremental caches to fit hosted CI disk limits. Release profiles are unchanged.
 - Build: `cargo build --workspace --release`.
 - TUI change: `cargo build -p ocean-tui --release`.
 - Daemon restarts: standing authorization to restart from `main`; use specific-PID kill, not blind `pkill`.
