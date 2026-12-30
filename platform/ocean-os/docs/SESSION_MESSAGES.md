@@ -724,7 +724,7 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 
 | Part | What it does today | What becomes of it |
 | --- | --- | --- |
-| Voice plans in Surface and its check scripts, ACP, `ocean-heartbeat`, iMessage, Grok Bot | Send no id | Can send one, in no fixed order |
+| The check scripts of Surface, ACP, `ocean-heartbeat`, iMessage, Grok Bot | Send no id | Can send one, in no fixed order |
 | `ocean_eval.py` (`daemon_turn`) | Sends a fresh `message_id` with each turn and repeats it when the same turn folder is posted again | Done |
 | Mentions from a shared room ([`persistent_rooms.rs`](../crates/ocean-daemon/src/persistent_rooms.rs)) | Wait in memory, so a restart or a refusal loses them | Saved together with the message that brought them |
 | Scheduled room wakes ([`room_agent_schedule.rs`](../crates/ocean-daemon/src/room_agent_schedule.rs)) | Start before the next time is saved, so a crash can repeat one | Stay as they are |

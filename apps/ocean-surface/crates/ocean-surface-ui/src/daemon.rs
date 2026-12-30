@@ -6260,23 +6260,15 @@ impl Daemon {
             }
         });
         self.streaming.set(true);
-        let body = AgentTurnRequest {
-            message_id: None,
-            prompt: markdown,
-            cwd: &context.workspace_root,
-            session_id: Some(session_id),
-            project_id: Some(&context.project_id),
-            client_type: Some(surface_client_type()),
-            guidance: None,
-            room_id: None,
-            thinking_level: None,
-            model_id: None,
-            images: None,
-            decision_token: Some(&decision_token),
-            client_context: None,
-            agent: None,
-            canvas: None,
-        };
+        let message_id = new_id();
+        let body = planner_turn_request(
+            &message_id,
+            markdown,
+            context,
+            session_id,
+            &decision_token,
+            surface_client_type(),
+        );
         let url = self.url.get_untracked();
         let post_url = format!("{}/v1/agent/turns", url.trim_end_matches('/'));
         let result = async {
@@ -7995,6 +7987,36 @@ impl PermissionSnapshotSource for DaemonPermissionSnapshotSource<'_> {
             self.epoch_claim,
             view,
         );
+    }
+}
+
+/// The turn request of a voice planner turn. It carries a message id minted per
+/// turn, so the daemon saves the message and a repeat after a lost answer does
+/// not run again.
+fn planner_turn_request<'a>(
+    message_id: &'a str,
+    markdown: &'a str,
+    context: &'a crate::voice::planner::PlannerContext,
+    session_id: &'a str,
+    decision_token: &'a str,
+    client_type: &'static str,
+) -> AgentTurnRequest<'a> {
+    AgentTurnRequest {
+        message_id: Some(message_id),
+        prompt: markdown,
+        cwd: &context.workspace_root,
+        session_id: Some(session_id),
+        project_id: Some(&context.project_id),
+        client_type: Some(client_type),
+        guidance: None,
+        room_id: None,
+        thinking_level: None,
+        model_id: None,
+        images: None,
+        decision_token: Some(decision_token),
+        client_context: None,
+        agent: None,
+        canvas: None,
     }
 }
 
@@ -12561,6 +12583,23 @@ mod tests {
             !src.contains(wiring.as_str()),
             "the browser-guidance wiring must stay removed",
         );
+    }
+
+    #[test]
+    fn planner_turn_request_carries_a_message_id() {
+        let context = crate::voice::planner::PlannerContext {
+            project_id: "p1".into(),
+            project_name: "Project".into(),
+            workspace_root: "/work".into(),
+        };
+        let id = "0123456789abcdef0123456789abcdef";
+        let body = planner_turn_request(id, "# Plan", &context, "s1", "tok", "surface-web");
+        let json = serde_json::to_value(&body).unwrap();
+        let sent = json["message_id"].as_str().unwrap();
+        assert!(!sent.is_empty());
+        assert_eq!(sent, id);
+        assert_eq!(json["session_id"], "s1");
+        assert_eq!(json["prompt"], "# Plan");
     }
 
     #[test]
