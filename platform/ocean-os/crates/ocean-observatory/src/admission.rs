@@ -88,6 +88,11 @@ pub enum AdmissionError {
 }
 
 /// Validates and records topology intent only. It never starts work or grants capability.
+///
+/// A replay of the same idempotency key is answered before parent-phase checks.
+/// Matching parent, root, and producer return the recorded execution and edge.
+/// A mismatch is `IdempotencyConflict`. Parent phase, depth, and authority apply
+/// only when the key is new.
 pub fn validate_admission(
     request: &AdmissionRequest,
     store: &ObservatoryStore,
@@ -96,9 +101,6 @@ pub fn validate_admission(
     config: AdmissionConfig,
 ) -> Result<AdmissionResult, AdmissionError> {
     validate_safe_metadata(request)?;
-    let snapshot = store.snapshot_at(None)?;
-    validate_against_snapshot(request, &snapshot, config.max_execution_depth)?;
-
     if let Some(previous) = admissions.by_idempotency_key.get(&request.idempotency_key) {
         if previous.parent_execution_id != request.parent_execution_id
             || previous.root_execution_id != request.root_execution_id
@@ -108,6 +110,9 @@ pub fn validate_admission(
         }
         return Ok(result_with_fresh_binding(previous, bindings));
     }
+
+    let snapshot = store.snapshot_at(None)?;
+    validate_against_snapshot(request, &snapshot, config.max_execution_depth)?;
 
     let identity = AdmissionIdentity {
         execution_id: Uuid::new_v4().to_string(),
@@ -372,7 +377,11 @@ mod tests {
         assert_eq!(first.execution_id, second.execution_id);
         assert_eq!(first.edge_id, second.edge_id);
         assert_ne!(first.binding_token, second.binding_token);
-        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(
+            bindings.consume_binding(&first.binding_token, &first.execution_id),
+            Err(crate::BindingError::InvalidOrConsumed)
+        );
     }
 
     fn safe_request() -> AdmissionRequest {
@@ -437,6 +446,61 @@ mod tests {
         (dir, store)
     }
 
+    fn finish_execution(store: &ObservatoryStore, execution_id: &str) {
+        let mut event = admitted_event(execution_id);
+        event.event_id = format!("finished-{execution_id}");
+        event.kind = crate::EventKind::ExecutionFinished;
+        event.payload = crate::EventPayload::ExecutionFinished {
+            phase: crate::ExecutionPhase::Finished,
+            duration_millis: 1,
+            error_classification: None,
+        };
+        store.append_event(event).unwrap();
+    }
+
+    #[test]
+    fn idempotent_retry_after_parent_finishes_returns_recorded_identity() {
+        let (_dir, store) = store_with_parents();
+        let mut admissions = AdmissionRegistry::default();
+        let mut bindings = BindingRegistry::new();
+        let config = AdmissionConfig::default();
+        let request = safe_request();
+
+        let first =
+            validate_admission(&request, &store, &mut admissions, &mut bindings, config).unwrap();
+        finish_execution(&store, "parent");
+
+        let mut fresh_key = safe_request();
+        fresh_key.idempotency_key = "request-2".into();
+        assert!(matches!(
+            validate_admission(&fresh_key, &store, &mut admissions, &mut bindings, config),
+            Err(AdmissionError::InvalidParentPhase)
+        ));
+
+        let retry =
+            validate_admission(&request, &store, &mut admissions, &mut bindings, config).unwrap();
+        assert_eq!(retry.execution_id, first.execution_id);
+        assert_eq!(retry.edge_id, first.edge_id);
+        assert_eq!(retry.root_execution_id, first.root_execution_id);
+        assert_ne!(retry.binding_token, first.binding_token);
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(
+            bindings.consume_binding(&first.binding_token, &first.execution_id),
+            Err(crate::BindingError::InvalidOrConsumed)
+        );
+        assert_eq!(
+            bindings.consume_binding(&retry.binding_token, &retry.execution_id),
+            Ok(())
+        );
+
+        let mut conflict = safe_request();
+        conflict.producer_id = "extension:other".into();
+        assert!(matches!(
+            validate_admission(&conflict, &store, &mut admissions, &mut bindings, config),
+            Err(AdmissionError::IdempotencyConflict)
+        ));
+    }
+
     #[test]
     fn validate_admission_fresh_then_idempotent_replay() {
         let (_dir, store) = store_with_parents();
@@ -456,8 +520,16 @@ mod tests {
         assert_eq!(first.execution_id, second.execution_id);
         assert_eq!(first.edge_id, second.edge_id);
         assert_ne!(first.binding_token, second.binding_token);
-        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings.len(), 1);
         assert_eq!(admissions.by_idempotency_key.len(), 1);
+        assert_eq!(
+            bindings.consume_binding(&first.binding_token, &first.execution_id),
+            Err(crate::BindingError::InvalidOrConsumed)
+        );
+        assert_eq!(
+            bindings.consume_binding(&second.binding_token, &second.execution_id),
+            Ok(())
+        );
     }
 
     #[test]
