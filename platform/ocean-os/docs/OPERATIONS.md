@@ -1629,16 +1629,32 @@ only for the actor that resolves to the credential's own principal. CI pulls
 need a `GH_TOKEN` room secret set through `secrets/set`; Bedrock returns no
 secret value on any route.
 
-### Reading the bridge without metrics
+### Reading the bridge
 
-There are no room or federation counters on `/metrics` yet. Until there are:
+`/metrics` carries these room series:
 
-- `access.state` on the snapshot is the primary signal: `live` is caught up,
+- `ocean_rooms_by_access_state{state}`: open rooms in each access state
+  (`local`, `connecting`, `live`, `recovering`, `revoked`). `live` is caught up,
   `recovering` is replaying from the durable cursor or misconfigured, `revoked`
   means this principal's membership was removed and nothing is writable.
-- `outbox` on the snapshot: pending rows that age while the state is `live`
-  mean the sender is not being confirmed. The ordered SSE stream is the only
-  confirmation rail; a ledger 201 never is.
+- `ocean_room_outbox_pending{room}` and `ocean_room_outbox_failed{room}`: rows
+  that wait to be sent or that failed, for every open room (0 when empty).
+- `ocean_room_outbox_oldest_pending_seconds{room}`: age of the oldest pending
+  row of the room, 0 when it has none. A row that ages while the state is
+  `live` means the sender is not being confirmed; the ordered SSE stream is the
+  only confirmation rail, a ledger 201 never is. Rows that already waited when
+  the daemon first ran this version count from that upgrade.
+- `ocean_room_federation_reconnects_total`: reconnects the bridge scheduled
+  since the daemon started, after any connection to a shared room ended. A
+  count that keeps rising means a room cannot hold its connection.
+- `ocean_room_metrics_failures_total`: scrapes where the room projection could
+  not be read; the room gauges are left out of such a scrape.
+- `ocean_room_database_waiting_seconds` and `ocean_room_database_running_seconds`
+  (`call="read"|"write"`): time that calls waited for the room database and used it.
+
+The snapshot's `access.state` and `outbox` carry the same signals per room.
+Beyond them:
+
 - The daemon log (`~/.local/state/ocean/logs/daemon.log`) carries the bridge's
   reconnects and refusals under the `room_federation` module; jittered
   reconnects cap at 60 s.
