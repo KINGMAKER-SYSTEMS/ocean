@@ -1,7 +1,7 @@
 use super::query_flag_truthy;
 use axum::{extract::Query, http::StatusCode, Json};
 use ocean_core::private_files::is_private_path;
-use ocean_runtime::private_files::PrivateFolders;
+use ocean_runtime::private_files::{link_destination, PrivateFolders};
 use ocean_spawn::folder::{ask, reach, read_about, read_in, NoAnswer};
 use serde_json::json;
 
@@ -345,6 +345,21 @@ pub(super) async fn fs_file(Query(q): Query<FsFileQuery>) -> (StatusCode, Json<s
     })
 }
 
+/// True when `raw` is, or passes through, a symlink whose final target is
+/// missing and would have been refused had it existed: a private name or
+/// outside `$HOME`.
+fn dangling_is_refused(home: Option<&str>, folders: &PrivateFolders, raw: &str) -> bool {
+    let Some(end) = link_destination(std::path::Path::new(&expand_tilde_in(raw, home))) else {
+        return false;
+    };
+    let Some(home_canon) = home.and_then(|h| std::fs::canonicalize(h).ok()) else {
+        return false;
+    };
+    is_private_path(&end)
+        || folders.refuses(&end)
+        || !path_is_under(&end.to_string_lossy(), &home_canon.to_string_lossy())
+}
+
 fn fs_file_in(
     home: Option<&str>,
     own: &[std::path::PathBuf],
@@ -367,6 +382,13 @@ fn fs_file_in(
     let (_home, target) = match resolve_under_home(home, raw) {
         Ok(v) => v,
         Err(e) => {
+            // A dangling link is judged by where it points, as a present one
+            // is, so the status never says whether the private file exists.
+            if matches!(e, FsResolveError::NotFound(_))
+                && dangling_is_refused(home, &private_folders, raw)
+            {
+                return refused();
+            }
             return (e.file_status(), Json(fs_file_error_body(&e.message())));
         }
     };
@@ -689,6 +711,32 @@ mod tests {
         assert_eq!(file_in(root, "~/notes.txt"), refusal());
         assert_eq!(file_in(root, "~/link.key"), refusal());
         assert_eq!(listed_files(root), ["main.rs"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_is_refused_like_a_present_one() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = home.path();
+        symlink(root.join(".env"), root.join("notes.txt")).unwrap();
+        symlink(root.join("gone/.env"), root.join("deep.txt")).unwrap();
+        symlink("notes.txt", root.join("chain.txt")).unwrap();
+        symlink(outside.path().join("missing"), root.join("away.txt")).unwrap();
+        symlink(root.join("gone.rs"), root.join("plain-link")).unwrap();
+
+        let dangling = ["~/notes.txt", "~/deep.txt", "~/chain.txt", "~/away.txt"];
+        for raw in dangling {
+            assert_eq!(file_in(root, raw), refusal(), "missing {raw}");
+        }
+        std::fs::write(root.join(".env"), "secret-value").unwrap();
+        for raw in ["~/notes.txt", "~/chain.txt"] {
+            assert_eq!(file_in(root, raw), refusal(), "present {raw}");
+        }
+        // Only a link to a harmless missing name, or no link, stays 404.
+        assert_eq!(file_in(root, "~/plain-link").0, 404);
+        assert_eq!(file_in(root, "~/nothing.txt").0, 404);
     }
 
     fn write_in(home: &std::path::Path, rel: &str) {
