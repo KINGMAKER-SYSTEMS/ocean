@@ -53,6 +53,12 @@ ignore = [
     "RUSTSEC-2026-0429",
     "RUSTSEC-2026-0545",
     "RUSTSEC-2026-0548",
+    # eventsource-stream 0.2.3 panics when a stream starts with a UTF-8 byte
+    # order mark. Ocean is exposed: ocean-protocol and ocean-mcp parse
+    # `text/event-stream` bodies, so a server can crash the reading task. 0.2.3
+    # is the newest release. Drop this when a patched eventsource-stream is out
+    # or the SSE parsing moves to another crate.
+    "RUSTSEC-2026-0733",
 ]
 # Yanked crates warn rather than fail (a yanked transitive dep shouldn't block a
 # hotfix); flip to "deny" once the tree is clean.
