@@ -1,4 +1,5 @@
 """Select what a change can affect. When this fails, the workflow builds everything."""
+import functools
 import os
 import pathlib
 import posixpath
@@ -27,12 +28,17 @@ def grep(*args):
     return [line.partition(':')[::2] for line in found.stdout.decode(errors='replace').splitlines()]
 
 
+@functools.cache
+def manifest_folder(folder):
+    """The nearest folder at or above `folder` that holds a Cargo.toml, found once per folder."""
+    if not folder or os.path.exists(f'{folder}/Cargo.toml'):
+        return folder
+    return manifest_folder(posixpath.dirname(folder))
+
+
 def package(file):
     """The folder of the nearest Cargo.toml, where `CARGO_MANIFEST_DIR` points."""
-    folder = posixpath.dirname(file)
-    while folder and not os.path.exists(f'{folder}/Cargo.toml'):
-        folder = posixpath.dirname(folder)
-    return folder
+    return manifest_folder(posixpath.dirname(file))
 
 
 def links(component):

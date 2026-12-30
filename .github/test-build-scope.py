@@ -172,5 +172,26 @@ class WorkflowStep(unittest.TestCase):
         self.assertNotEqual(head, broken)
 
 
+class PackageLookups(unittest.TestCase):
+    def test_a_folder_is_looked_up_once(self):
+        scope.manifest_folder.cache_clear()
+        self.addCleanup(scope.manifest_folder.cache_clear)
+        stats = []
+        real = os.path.exists
+
+        def counted(path):
+            stats.append(path)
+            return real(path)
+
+        with mock.patch.object(scope.os.path, 'exists', counted):
+            first = scope.package(f'{SURFACE}/src/a.rs'), scope.package(f'{SURFACE}/src/b.rs')
+            scope.links(SURFACE)
+            after_first = len(stats)
+            scope.links(SURFACE)
+        self.assertEqual(first[0], first[1])
+        self.assertEqual(len(stats), after_first, 'a second look stats nothing new')
+        self.assertEqual(len(stats), len(set(stats)), 'no Cargo.toml is stat\'d twice')
+
+
 if __name__ == '__main__':
     unittest.main()
