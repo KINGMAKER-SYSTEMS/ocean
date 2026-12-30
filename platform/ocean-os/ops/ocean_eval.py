@@ -1212,10 +1212,17 @@ def approve_all(port, member, session, token, stop):
 def daemon_turn(port, member, config, session, workdir, prompt, folder):
     folder.mkdir(mode=0o700, exist_ok=True)
     token = secrets.token_hex(32)
+    # Kept in the turn folder, so posting the same turn again repeats its id and starts nothing twice.
+    id_file = folder / "message_id"
+    message_id = id_file.read_text().strip() if id_file.is_file() else ""
+    if not message_id:
+        message_id = "eval-" + secrets.token_hex(16)
+        id_file.write_text(message_id)
     ack = mutate(port, member, "/v1/agent/turns", {
         "session_id": session, "cwd": str(workdir), "prompt": prompt,
         "client_type": "cli", "model_id": config["model"],
         "decision_token": token, "advisor": {"enabled": False},
+        "message_id": message_id,
     })
     if ack["session_id"] != session:
         raise EvalError("daemon turn acknowledgement changed sessions")
