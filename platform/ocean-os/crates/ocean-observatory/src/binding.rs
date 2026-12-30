@@ -66,6 +66,8 @@ impl BindingRegistry {
         Self::default()
     }
 
+    /// Issues a token for `execution_id` and revokes any earlier unconsumed token
+    /// for that same execution.
     #[must_use]
     pub fn issue(&mut self, execution_id: impl Into<String>) -> BindingToken {
         self.issue_at(execution_id, Instant::now())
@@ -73,11 +75,14 @@ impl BindingRegistry {
 
     fn issue_at(&mut self, execution_id: impl Into<String>, now: Instant) -> BindingToken {
         self.evict_expired_at(now);
+        let execution_id = execution_id.into();
+        self.entries
+            .retain(|_, entry| entry.execution_id != execution_id);
         let token = BindingToken::generate();
         self.entries.insert(
             token.clone(),
             BindingEntry {
-                execution_id: execution_id.into(),
+                execution_id,
                 expires_at: now + BINDING_TTL,
             },
         );
@@ -170,6 +175,29 @@ mod tests {
         assert_eq!(
             registry.consume_binding(&token, "execution-a"),
             Err(BindingError::InvalidOrConsumed)
+        );
+    }
+
+    #[test]
+    fn issuing_again_revokes_the_previous_unconsumed_token_for_that_execution() {
+        let now = Instant::now();
+        let mut registry = BindingRegistry::new();
+        let first = registry.issue_at("execution-a", now);
+        let other = registry.issue_at("execution-b", now);
+        let second = registry.issue_at("execution-a", now);
+        assert_ne!(first, second);
+        assert_eq!(registry.len(), 2);
+        assert_eq!(
+            registry.consume_binding_at(&first, "execution-a", now),
+            Err(BindingError::InvalidOrConsumed)
+        );
+        assert_eq!(
+            registry.consume_binding_at(&other, "execution-b", now),
+            Ok(())
+        );
+        assert_eq!(
+            registry.consume_binding_at(&second, "execution-a", now),
+            Ok(())
         );
     }
 
