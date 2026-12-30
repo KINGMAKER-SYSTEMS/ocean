@@ -28,6 +28,14 @@ class Selection(unittest.TestCase):
                      f'{SURFACE}/AGENTS.md', 'packages/ocean-agents/assistants/bonzai/profile.json'):
             self.assertSelects(path)
 
+    def test_documents_are_searched_for_in_one_grep(self):
+        searches = []
+        with mock.patch.object(scope, 'links', return_value=set()), \
+                mock.patch.object(scope, 'grep', side_effect=lambda *args: searches.append(args) or []):
+            chosen = scope.build_scope([f'platform/ocean-os/docs/unread/{n}.md' for n in range(5)])
+        self.assertEqual(len(searches), 1)
+        self.assertFalse(any(chosen.values()))
+
     def test_markdown_inside_source_is_code(self):
         self.assertSelects(f'{PLATFORM}/ocean-agent/src/prompt.md', 'ocean')
 

@@ -67,17 +67,39 @@ def links(component):
     return found
 
 
-def only_read_by_people(path):
-    """Whether a file is documentation that no Rust code names, by itself or by a folder below `docs`."""
+def docs_names(path):
+    """The names Rust code could use for a document under a `docs` folder: itself and its folders; None otherwise."""
+    if not path.endswith('.md') or path.endswith('/AGENTS.md'):
+        return None
+    _, docs, name = f'/{path}'.partition('/docs/')
+    if not docs:
+        return None
+    return [name, *map(str, pathlib.PurePosixPath(name).parents)][:-1]
+
+
+def read_by_code(paths):
+    """The lines of Rust code, from one `git grep`, that name a document under `docs` or a folder of it."""
+    names = {name for path in paths for name in docs_names(path) or ()}
+    if not names:
+        return []
+    return [code for _, code in grep(*(arg for name in sorted(names) for arg in ('-e', f'docs/{name}"')), '--', '*.rs')]
+
+
+def only_read_by_people(path, lines=None):
+    """Whether a file is documentation that no Rust code names, by itself or by a folder below `docs`.
+
+    `lines` is what `read_by_code` found for a batch of paths; without it, this file is searched alone.
+    """
     if path.endswith('/AGENTS.md') or path in ('AGENTS.md', 'events.md'):
         return True
     if not path.endswith('.md'):
         return False
-    _, docs, name = f'/{path}'.partition('/docs/')
-    if not docs:
+    names = docs_names(path)
+    if names is None:
         return '/' not in path
-    names = [name, *map(str, pathlib.PurePosixPath(name).parents)][:-1]
-    return not grep(*(arg for name in names for arg in ('-e', f'docs/{name}"')), '--', '*.rs')
+    if lines is None:
+        lines = read_by_code([path])
+    return not any(f'docs/{name}"' in code for name in names for code in lines)
 
 
 def near_mac_code(base):
@@ -90,8 +112,9 @@ def near_mac_code(base):
 def build_scope(paths):
     scope = dict.fromkeys([*COMPONENTS, 'installers', 'mac'], False)
     inputs = {name: {folder, *links(folder)} for name, folder in COMPONENTS.items()}
+    lines = read_by_code(paths)
     for path in paths:
-        if not path or only_read_by_people(path):
+        if not path or only_read_by_people(path, lines):
             continue
         if path.startswith(('.github/', '.cargo/')) or '/' not in path:
             return dict.fromkeys(scope, True)
