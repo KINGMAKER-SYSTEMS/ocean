@@ -20,13 +20,25 @@ private final class StubDaemon: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var recordedTurnBodies: [[String: Any]] = []
     nonisolated(unsafe) private static var agentTools: [String] = ["read"]
     nonisolated(unsafe) private static var stream: Stream = .lines([])
+    nonisolated(unsafe) private static var lostTurnResponses = 0
+    nonisolated(unsafe) private static var echoMessageID = true
+    nonisolated(unsafe) private static var startedMessageIDs: [String] = []
 
     static let turnID = "11111111-1111-4111-8111-111111111111"
     static let sessionID = "22222222-2222-4222-8222-222222222222"
 
-    static func reset(agentTools tools: [String] = ["read"], stream newStream: Stream) {
+    /// `lostTurnResponses` turn requests reach the daemon, which accepts them,
+    /// but the answer never gets back. A daemon that keeps `echoMessageID` off
+    /// ignores the id, as an older one does, and starts a turn each time.
+    static func reset(
+        agentTools tools: [String] = ["read"], stream newStream: Stream,
+        lostTurnResponses lost: Int = 0, echoMessageID echo: Bool = true
+    ) {
         lock.lock()
         defer { lock.unlock() }
+        lostTurnResponses = lost
+        echoMessageID = echo
+        startedMessageIDs = []
         recordedCalls = []
         recordedTurnBodies = []
         agentTools = tools
@@ -37,6 +49,13 @@ private final class StubDaemon: URLProtocol, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return recordedCalls
+    }
+
+    /// Turns the daemon really started: a repeated id starts none.
+    static var turnsStarted: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return startedMessageIDs.count
     }
 
     static var turnBodies: [[String: Any]] {
@@ -67,6 +86,23 @@ private final class StubDaemon: URLProtocol, @unchecked Sendable {
         }
         let tools = Self.agentTools
         let stream = Self.stream
+        var dropResponse = false
+        var echoed: String?
+        var repeated = false
+        if url.path == "/v1/agent/turns" {
+            let id = (Self.recordedTurnBodies.last?["message_id"] as? String)
+            if let id, Self.echoMessageID {
+                echoed = id
+                repeated = Self.startedMessageIDs.contains(id)
+                if !repeated { Self.startedMessageIDs.append(id) }
+            } else {
+                Self.startedMessageIDs.append(id ?? "")
+            }
+            if Self.lostTurnResponses > 0 {
+                Self.lostTurnResponses -= 1
+                dropResponse = true
+            }
+        }
         Self.lock.unlock()
 
         func respond(_ status: Int, _ object: [String: Any]) {
@@ -80,8 +116,15 @@ private final class StubDaemon: URLProtocol, @unchecked Sendable {
             respond(200, ["ok": true, "agent": ["name": name, "config": ["tools": tools]]])
         case ("GET", let path) where path.hasPrefix("/v1/agent/sessions/"):
             respond(200, ["ok": true, "turns": []])
+        case ("POST", "/v1/agent/turns") where dropResponse:
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
         case ("POST", "/v1/agent/turns"):
-            respond(202, ["ok": true, "turn_id": Self.turnID, "session_id": Self.sessionID, "status": "running"])
+            var answer: [String: Any] = [
+                "ok": true, "turn_id": Self.turnID, "session_id": Self.sessionID, "status": "running",
+            ]
+            if let echoed { answer["message_id"] = echoed }
+            if repeated { answer["repeated"] = true }
+            respond(202, answer)
         case ("POST", let path) where path.hasSuffix("/cancel"):
             respond(200, ["ok": true, "state": "cancelling"])
         case ("GET", "/v1/agent/events"):
@@ -199,6 +242,74 @@ final class DaemonClientTests: XCTestCase {
         _ = try await ask(client(), store)
         XCTAssertEqual(StubDaemon.turnBodies.last?["session_id"] as? String, StubDaemon.sessionID)
         XCTAssertFalse(StubDaemon.calls.contains { $0.path.hasSuffix("/cancel") })
+    }
+
+    func testTheTurnCarriesAMessageIDThatOnlyTheIMessageDecides() async throws {
+        let (store, root) = store()
+        defer { try? FileManager.default.removeItem(at: root) }
+        StubDaemon.reset(stream: .lines(
+            frame("turn_started", [:]) + frame("assistant_text_delta", ["delta": "ok"])
+                + frame("turn_finished", ["status": "completed"])
+        ))
+        _ = try await ask(client(), store)
+        _ = try await ask(client(), store)
+        let id = try XCTUnwrap(StubDaemon.turnBodies.first?["message_id"] as? String)
+        XCTAssertNotNil(UUID(uuidString: id))
+        XCTAssertEqual(id, turnMessageID(forMessage: "m-1"))
+        XCTAssertNotEqual(id, turnMessageID(forMessage: "m-2"))
+        XCTAssertEqual(StubDaemon.turnBodies.last?["message_id"] as? String, id)
+    }
+
+    func testALostAcknowledgementIsRecoveredFromTheOneTurnTheDaemonRan() async throws {
+        let (store, root) = store()
+        defer { try? FileManager.default.removeItem(at: root) }
+        StubDaemon.reset(
+            stream: .lines(
+                frame("turn_started", [:])
+                    + frame("assistant_text_delta", ["delta": "Twelve posts are live."])
+                    + frame("turn_finished", ["status": "completed"])
+            ),
+            lostTurnResponses: 1
+        )
+
+        let reply = try await ask(client(), store)
+
+        XCTAssertEqual(reply, "Twelve posts are live.")
+        let bodies = StubDaemon.turnBodies
+        XCTAssertEqual(bodies.count, 2)
+        XCTAssertEqual(bodies[0]["message_id"] as? String, bodies[1]["message_id"] as? String)
+        XCTAssertEqual(bodies[0]["prompt"] as? String, bodies[1]["prompt"] as? String)
+        XCTAssertEqual(StubDaemon.turnsStarted, 1)
+        XCTAssertEqual(try store.session(for: "ada", agent: "text-admin"), StubDaemon.sessionID)
+        XCTAssertFalse(StubDaemon.calls.contains { $0.path.hasSuffix("/cancel") })
+    }
+
+    func testATurnRequestIsRepeatedOnlyOnce() async throws {
+        let (store, root) = store()
+        defer { try? FileManager.default.removeItem(at: root) }
+        StubDaemon.reset(stream: .lines([]), lostTurnResponses: 2)
+        do {
+            _ = try await ask(client(), store)
+            XCTFail("two lost answers must fail")
+        } catch {
+            XCTAssertEqual(error as? BridgeError, .daemonFailure)
+        }
+        XCTAssertEqual(StubDaemon.turnBodies.count, 2)
+    }
+
+    func testADaemonThatIgnoresTheIDDoesNotGetASecondTurnAnswered() async throws {
+        let (store, root) = store()
+        defer { try? FileManager.default.removeItem(at: root) }
+        StubDaemon.reset(stream: .lines([]), lostTurnResponses: 1, echoMessageID: false)
+        do {
+            _ = try await ask(client(), store)
+            XCTFail("a turn that may not be the first must not be answered")
+        } catch {
+            XCTAssertEqual(error as? BridgeError, .daemonFailure)
+        }
+        XCTAssertEqual(
+            StubDaemon.calls.last, .init(method: "POST", path: "/v1/requests/\(StubDaemon.turnID)/cancel")
+        )
     }
 
     func testATurnThatOutlastsTheLimitIsCancelledInTheDaemon() async throws {
