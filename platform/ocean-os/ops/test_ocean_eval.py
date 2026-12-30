@@ -457,6 +457,25 @@ class EvaluationTest(unittest.TestCase):
             self.assertIn(f"+{expected}\n", paths["patch.diff"].read_text())
 
 
+class DaemonTurnMessageIdTest(unittest.TestCase):
+    def post(self, folder, prompt="go"):
+        config = {"model": "m"}
+        with patch.object(runner, "mutate", return_value={"session_id": "s", "turn_id": "t"}) as mutate, \
+                patch.object(runner, "collect_trace", return_value={}), \
+                patch.object(runner, "parse_trace", return_value={}), \
+                patch.object(runner, "approve_all"):
+            runner.daemon_turn(1, "cu-x", config, "s", Path("/w"), prompt, folder)
+        self.assertEqual(mutate.call_args.args[2], "/v1/agent/turns")
+        return mutate.call_args.args[3]
+
+    def test_each_turn_sends_a_fresh_message_id_and_a_repost_reuses_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            first = self.post(Path(scratch) / "turn")["message_id"]
+            self.assertTrue(first)
+            self.assertEqual(self.post(Path(scratch) / "turn")["message_id"], first)
+            self.assertNotEqual(self.post(Path(scratch) / "readback")["message_id"], first)
+
+
 class ComputerUseTasksTest(unittest.TestCase):
     def setUp(self):
         self.doc = runner.read_json(runner.FIXTURES / "computer-use" / "tasks.json")
