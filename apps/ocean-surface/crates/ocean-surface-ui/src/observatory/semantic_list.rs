@@ -22,6 +22,8 @@ pub struct SemanticRow {
     /// In-flight activity pills (reducer contract §5.3); empty on terminal rows.
     pub pills: Vec<ActivityPill>,
     pub phase: ExecutionPhase,
+    /// A child execution is nested directly under this row (`aria-expanded`).
+    pub has_children: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -137,7 +139,20 @@ pub fn build_semantic_layout(
     let mut layout = SemanticLayout::default();
     let mut shown = 0_usize;
     for (trees, completed) in [(active_trees, false), (completed_trees, true)] {
-        for (node, depth) in trees.into_iter().flat_map(|tree| tree.nodes) {
+        for (node, depth, has_children) in trees.into_iter().flat_map(|tree| {
+            // Pre-order: a node has children when the next one sits deeper.
+            let deeper: Vec<bool> = (0..tree.nodes.len())
+                .map(|i| {
+                    tree.nodes
+                        .get(i + 1)
+                        .is_some_and(|next| next.1 > tree.nodes[i].1)
+                })
+                .collect();
+            tree.nodes
+                .into_iter()
+                .zip(deeper)
+                .map(|((node, depth), has_children)| (node, depth, has_children))
+        }) {
             if shown >= cap {
                 layout
                     .overflow
@@ -152,6 +167,7 @@ pub fn build_semantic_layout(
                 detail: node_detail(node),
                 pills: activity_pills(node),
                 phase: node.phase,
+                has_children,
             };
             if completed {
                 layout.completed.push(row);
@@ -177,16 +193,92 @@ fn node_detail(node: &ExecutionState) -> String {
     }
 }
 
+/// `aria-level` is 1-based; roots are depth 0 (reducer contract §9.2).
+fn aria_level(depth: usize) -> usize {
+    depth + 1
+}
+
+/// Screen-reader name of the phase badge, e.g. `Phase: Running` (§9.2).
+fn phase_aria_label(phase: ExecutionPhase) -> String {
+    let label = phase.label();
+    let mut chars = label.chars();
+    let head: String = chars
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .collect();
+    format!("Phase: {head}{}", chars.as_str())
+}
+
+/// Row to focus after `key` while row `current` of `len` has focus (§9.1).
+/// Arrows stop at the ends; with no focused row, ↓ starts at the first and ↑ at
+/// the last. Other keys keep focus where it is.
+fn focus_target(current: Option<usize>, len: usize, key: &str) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match (key, current) {
+        ("ArrowDown", Some(i)) => Some((i + 1).min(len - 1)),
+        ("ArrowDown", None) => Some(0),
+        ("ArrowUp", Some(i)) => Some(i.saturating_sub(1)),
+        ("ArrowUp", None) => Some(len - 1),
+        _ => None,
+    }
+}
+
+/// Moves focus between the tree's visible rows on ↑/↓; Enter on a focused row
+/// is the button's own click.
+fn on_tree_keydown(ev: web_sys::KeyboardEvent) {
+    use wasm_bindgen::JsCast;
+    let key = ev.key();
+    if key != "ArrowDown" && key != "ArrowUp" {
+        return;
+    }
+    let Some(tree) = ev
+        .current_target()
+        .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+    else {
+        return;
+    };
+    let Ok(items) = tree.query_selector_all("[role=\"treeitem\"]") else {
+        return;
+    };
+    let active = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.active_element());
+    let current = active.and_then(|active| {
+        (0..items.length()).find(|&i| items.item(i).is_some_and(|item| item == *active.as_ref()))
+    });
+    let Some(next) = focus_target(current.map(|i| i as usize), items.length() as usize, &key)
+    else {
+        return;
+    };
+    ev.prevent_default();
+    if let Some(row) = items
+        .item(next as u32)
+        .and_then(|item| item.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = row.focus();
+    }
+}
+
 fn row_view(row: SemanticRow, selected: RwSignal<Option<String>>) -> impl IntoView {
     let execution_id = row.execution_id.clone();
-    let selected_id = row.execution_id;
+    let selected_id = row.execution_id.clone();
     let phase = row.phase;
+    let level = aria_level(row.depth);
+    let expanded = row.has_children.then_some("true");
+    let selected_flag = row.execution_id.clone();
     let detail = row.detail;
     let pills: Vec<String> = row.pills.iter().map(ActivityPill::label).collect();
     view! {
-        <li style=format!("--ocean-floor-depth: {}", row.depth)>
+        <li role="none" style=format!("--ocean-floor-depth: {}", row.depth)>
             <button
                 type="button"
+                role="treeitem"
+                attr:aria-level=level.to_string()
+                aria-expanded=expanded
+                aria-selected=move || (selected.get().as_deref() == Some(selected_flag.as_str())).to_string()
                 class="ocean-floor__execution-row"
                 class:is-selected=move || selected.get().as_deref() == Some(selected_id.as_str())
                 on:click=move |_| selected.set(Some(execution_id.clone()))
@@ -202,7 +294,7 @@ fn row_view(row: SemanticRow, selected: RwSignal<Option<String>>) -> impl IntoVi
                         .map(|pill| view! { <span class="ocean-floor__pill">{pill}</span> })
                         .collect_view()}
                 </span>
-                <span class="ocean-floor__phase-label">{phase.label()}</span>
+                <span class="ocean-floor__phase-label" role="img" aria-label=phase_aria_label(phase)>{phase.label()}</span>
             </button>
         </li>
     }
@@ -247,7 +339,12 @@ pub fn SemanticExecutionList(
                     </div>
                 }
             >
-                <ul class="ocean-floor__execution-list">
+                <ul
+                    class="ocean-floor__execution-list"
+                    role="tree"
+                    aria-label="Active executions"
+                    on:keydown=on_tree_keydown
+                >
                     <For
                         each=active
                         key=row_key
@@ -257,7 +354,12 @@ pub fn SemanticExecutionList(
                 <Show when=move || !layout.get().completed.is_empty()>
                     <details class="ocean-floor__completed">
                         <summary>{move || format!("Completed ({})", layout.get().completed.len())}</summary>
-                        <ul class="ocean-floor__execution-list">
+                        <ul
+                            class="ocean-floor__execution-list"
+                            role="tree"
+                            aria-label="Completed executions"
+                            on:keydown=on_tree_keydown
+                        >
                             <For
                                 each=completed
                                 key=row_key
@@ -396,6 +498,76 @@ mod tests {
             ids(&layout.active),
             [("new", 0), ("old", 0), ("old-run", 1), ("old-done", 1)]
         );
+    }
+
+    #[test]
+    fn rows_with_nested_children_are_marked_and_levels_follow_depth() {
+        let nodes = map(vec![
+            exec(
+                "root",
+                None,
+                ExecutionPhase::Running,
+                "2026-01-01T00:00:03Z",
+            ),
+            exec(
+                "kid",
+                Some("root"),
+                ExecutionPhase::Running,
+                "2026-01-01T00:00:04Z",
+            ),
+            exec(
+                "leaf",
+                Some("kid"),
+                ExecutionPhase::Admitted,
+                "2026-01-01T00:00:05Z",
+            ),
+            exec(
+                "solo",
+                None,
+                ExecutionPhase::Running,
+                "2026-01-01T00:00:01Z",
+            ),
+        ]);
+        let layout = build_semantic_layout(&nodes, VISIBLE_ROW_CAP);
+        let flags: Vec<(&str, usize, bool)> = layout
+            .active
+            .iter()
+            .map(|r| (r.execution_id.as_str(), aria_level(r.depth), r.has_children))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("root", 1, true),
+                ("kid", 2, true),
+                ("leaf", 3, false),
+                ("solo", 1, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn phase_badge_label_names_the_phase() {
+        assert_eq!(phase_aria_label(ExecutionPhase::Running), "Phase: Running");
+        assert_eq!(
+            phase_aria_label(ExecutionPhase::Finished),
+            "Phase: Complete"
+        );
+        assert_eq!(
+            phase_aria_label(ExecutionPhase::TimedOut),
+            "Phase: Timed out"
+        );
+    }
+
+    #[test]
+    fn arrows_move_focus_to_adjacent_rows_and_stop_at_the_ends() {
+        assert_eq!(focus_target(Some(0), 3, "ArrowDown"), Some(1));
+        assert_eq!(focus_target(Some(2), 3, "ArrowDown"), Some(2));
+        assert_eq!(focus_target(Some(2), 3, "ArrowUp"), Some(1));
+        assert_eq!(focus_target(Some(0), 3, "ArrowUp"), Some(0));
+        assert_eq!(focus_target(None, 3, "ArrowDown"), Some(0));
+        assert_eq!(focus_target(None, 3, "ArrowUp"), Some(2));
+        assert_eq!(focus_target(Some(0), 0, "ArrowDown"), None);
+        assert_eq!(focus_target(Some(0), 3, "Enter"), None);
     }
 
     fn pills(rows: &[SemanticRow], id: &str) -> Vec<String> {

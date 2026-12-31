@@ -63,6 +63,7 @@ use super::{
     AppState,
 };
 
+mod notes;
 #[cfg(all(test, unix))]
 pub(crate) mod tests;
 mod waits;
@@ -750,6 +751,8 @@ struct Told {
     /// Tool calls that returned the result of a job or a helper.
     returned_results: Vec<(String, RequestId)>,
     notes: Vec<Note>,
+    /// The notes of other sessions that the turn has read.
+    notes_read: HashSet<RequestId>,
     /// The jobs and tasks whose results the turn has so far, and the jobs of which a note said that
     /// they run.
     results: HashSet<RequestId>,
@@ -962,6 +965,7 @@ impl JobHost for TurnJobs {
         let mut news = news.await.map_err(unreadable).unwrap_or_default();
         let tasks = self.task_news().await.map_err(unreadable);
         let tasks = tasks.unwrap_or_default();
+        let notes = self.unread_notes().await;
         let mut told = lock(&self.told);
         let says_itself = |told: &Told, id| told.gone_on.iter().any(|gone| gone.job.id == id);
         news.ended.retain(|row| !told.results.contains(&row.id));
@@ -973,6 +977,9 @@ impl JobHost for TurnJobs {
         }
         if !tasks.ended.is_empty() {
             parts.push(helpers::note(&tasks));
+        }
+        if !notes.is_empty() {
+            parts.push(notes::text(&notes));
         }
         if parts.is_empty() {
             return None;
