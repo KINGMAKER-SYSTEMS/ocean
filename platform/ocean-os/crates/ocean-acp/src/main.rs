@@ -44,7 +44,7 @@ use agent_client_protocol::schema::{
 use agent_client_protocol::{Agent, Client, ConnectionTo, Dispatch, Result as AcpResult, Stdio};
 use anyhow::Context;
 use clap::Parser;
-use ocean_agent_sdk::ThinkingLevel;
+use ocean_agent_sdk::{AgentTurnId, ThinkingLevel};
 use ocean_core::{
     always_allow, permission_answer, permission_card, OceanEvent, PermissionDecision,
     PermissionDetail,
@@ -822,6 +822,11 @@ async fn run_turn(
     // /v1/events, so a localhost page that sniffs the permission_id off the SSE
     // can't approve this turn's gated tools.
     let decision_token = ocean_core::mint_decision_token();
+    // #2791: the id of this prompt. It rides the turn body as `message_id`, is
+    // the id of the turn the daemon starts for it, and is sent again unchanged
+    // when the same prompt is submitted once more, so the daemon answers with
+    // the first turn and never runs the prompt twice.
+    let message_id = AgentTurnId::new_v4();
     spawn_permission_bridge(
         client,
         conn,
@@ -848,6 +853,7 @@ async fn run_turn(
                     known_daemon_id,
                     model_id,
                     thinking_level,
+                    message_id,
                     Some(decision_token),
                 )
                 .await
@@ -1534,6 +1540,7 @@ mod tests {
                 None,
                 sessions.model_id("editor"),
                 thinking_level_from_meta(&req),
+                AgentTurnId::new_v4(),
                 None,
             )
             .await
