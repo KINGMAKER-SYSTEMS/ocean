@@ -93,6 +93,8 @@ pub(crate) async fn undo(
     Path(session): Path<SessionId>,
     Json(request): Json<UndoRequest>,
 ) -> Answer {
+    // From here on, no queued message of the chat starts before the undo is over.
+    let pending = state.session_messages.undo_pending(session);
     let lease = state.runtime.session_operation(session);
     let Ok(lease) = tokio::time::timeout(TURN_END, lease).await else {
         let busy = "this chat is still working; stop it or wait until it is done";
@@ -105,6 +107,9 @@ pub(crate) async fn undo(
             // What the person took back must not go on by itself.
             state.session_messages.rest(session).await;
         }
+        // The chat and its queue are free before the person is answered.
+        drop(lease);
+        drop(pending);
         done
     });
     let done = work.await;
@@ -159,11 +164,15 @@ mod tests {
         };
         let turn = state.runtime.session_operation(session).await;
         assert_eq!(undo().await.0, StatusCode::CONFLICT);
+        let pending = || state.session_messages.is_undo_pending(session);
+        assert!(!pending(), "a refused undo holds no queue");
         let end = async {
             tokio::time::sleep(TURN_END / 2).await;
+            assert!(pending(), "the undo does not hold the queue");
             drop(turn);
         };
         let (answer, ()) = tokio::join!(undo(), end);
         assert_eq!(answer.0, StatusCode::NOT_FOUND, "{:?}", answer.1);
+        assert!(!pending(), "the queue is not let go");
     }
 }

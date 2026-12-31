@@ -655,7 +655,7 @@ guesses.
 | A helper hangs | Its time runs out, and its sender is told | `built` |
 | A task ends without a turn, or its deadline stops its turn | The session that sent it is told | `built` |
 | The same for a message that no session sent | It stands among what needs a person in `GET /v1/running` | `planned` |
-| A person wants to undo a turn while messages are queued for its session | The undo goes before the next queued message | `planned` |
+| A person wants to undo a turn while messages are queued for its session | The undo goes before the next queued message | `built` |
 | Ocean stops while a question is open or after its answer | Both are in the table. The next daemon wakes whoever has not read them yet | `built` |
 | Nobody answers a question | It is closed after its time, and the task goes on without | `built` |
 | A session sends new helpers at every wake | The chain stops at its limit, or the chat rests after its 20 wakes | `built` |
