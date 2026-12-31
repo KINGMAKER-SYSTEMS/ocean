@@ -639,6 +639,9 @@ target.
     says which task a result is about, because the chat may no longer have sent it in its
     history.
   - Everything that another session wrote goes through `block`.
+  - A note (`session_send` with `note`) starts nothing. `TurnJobs::news` (`jobs/notes.rs`) hands the
+    unread ones to the turn, between two tool calls and when its next turn begins, as `kind="note"`
+    blocks, and marks them read; `clean_up_daily` deletes those unread for `NOTE_DAYS`.
   Verify with `--bin ocean-daemon helpers::` and `--test helpers`, which kills real daemons.
 - `questions.rs` lets a task ask whoever gave it: `session_ask`, the answer by
   `session_send` with `reply_to` or `POST /v1/messages/{id}/answer`, and what both sides
