@@ -81,7 +81,7 @@ whoever was told that a turn started finds its message again after a power cut.
 | `result` | The text and how the turn ended. Of a question, the answer | `built` |
 | `body` | The request, only while Ocean may still run it, and what is known about its last wait. Of a question, its text while it is open | `built` |
 | `cancel_ms` | When it was first asked to stop, by somebody or by its deadline | `built` |
-| `kind` | `task`, `job` or `question`. A row of the kind `asked` tells a session of a question, and no call lists it. Notes come later | `built` |
+| `kind` | `task`, `job` or `question`. A row of the kind `asked` tells a session of a question, and a `note` tells it something and expects nothing back (`done`, no `reply`, read when `started_ms` is set, deleted after 7 days unread). No call lists them | `built` |
 | `from_session` | The session that sent it, filled in by Ocean and never by the sender | `built` |
 | `from_turn` | The turn that sent it | `built` |
 | `parent_id` | The message that the sender was working on | `built` |
