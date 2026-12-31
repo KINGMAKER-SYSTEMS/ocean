@@ -1,3 +1,4 @@
+pub mod activity_pills;
 pub mod adapter;
 pub mod domain;
 pub mod inspector;
@@ -309,6 +310,7 @@ mod tests {
                     permission_waiting: false,
                     permission_reason: None,
                     model_alias: None,
+                    model_rerouted_to: None,
                     floor_slot: 0,
                     started_at: "2026-07-17T00:00:00Z".into(),
                     last_cursor: 1,
