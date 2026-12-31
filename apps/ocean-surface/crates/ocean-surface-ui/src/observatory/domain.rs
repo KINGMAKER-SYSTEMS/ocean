@@ -362,6 +362,8 @@ pub enum IntegrityState {
     Historical,
     /// The daemon is reachable but cannot serve the requested history.
     ReplayUnavailable,
+    /// The daemon has no Observatory routes or the feature is off.
+    Unsupported,
 }
 
 impl IntegrityState {
@@ -373,6 +375,7 @@ impl IntegrityState {
             Self::Disconnected => "offline",
             Self::Historical => "replay",
             Self::ReplayUnavailable => "replay unavailable",
+            Self::Unsupported => "not available",
         }
     }
 
@@ -495,6 +498,8 @@ mod tests {
             "replay unavailable"
         );
         assert!(IntegrityState::ReplayUnavailable.veils_floor());
+        assert_eq!(IntegrityState::Unsupported.label(), "not available");
+        assert!(IntegrityState::Unsupported.veils_floor());
     }
 
     fn execution(id: &str, phase: ExecutionPhase) -> ExecutionState {

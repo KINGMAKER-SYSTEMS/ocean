@@ -1019,6 +1019,130 @@ async fn a_helper_gets_another_task_from_its_own_sender_only() {
     assert_eq!(fixture.tasks().await.len(), 2);
 }
 
+/// The helper of a chat that is done, and the id of its session.
+async fn a_done_helper(fixture: &Fixture) -> SessionId {
+    fixture.agent("reader", "tools = ['read', 'ls']\n");
+    fixture.sends(vec![send("reader", "first")], |_| Answer::Says("done"));
+    let turn = fixture.say(json!({})).await;
+    fixture.is(turn, Done).await;
+    let helper = fixture.tasks().await.remove(0).to_session.unwrap();
+    fixture.is_free(helper).await;
+    helper
+}
+
+async fn notes_of(fixture: &Fixture, session: SessionId) -> Vec<SessionMessage> {
+    fixture
+        .store(move |store| store.unread_notes(session))
+        .await
+}
+
+#[tokio::test]
+async fn a_note_is_saved_for_a_helper_and_starts_nothing() {
+    let fixture = Fixture::new().await;
+    let helper = a_done_helper(&fixture).await;
+    let helped = fixture.helped_with().len();
+    let call = json!({ "session_id": helper, "note": " remember the tests " });
+    fixture.sends(vec![(SEND, call)], |_| Answer::Says("done"));
+    fixture.say(json!({})).await;
+    fixture.is_free(helper).await;
+
+    let notes = notes_of(&fixture, helper).await;
+    assert_eq!(notes.len(), 1, "{}", fixture.saved(fixture.chat));
+    let note = &notes[0];
+    assert_eq!(note.kind, SessionMessage::NOTE);
+    assert_eq!(note.from_session, Some(fixture.chat));
+    assert_eq!(note.result.as_deref(), Some("remember the tests"));
+    assert_eq!(fixture.tasks().await.len(), 1, "no task was queued");
+    assert_eq!(
+        fixture.helped_with().len(),
+        helped,
+        "the helper was not asked"
+    );
+    assert!(!fixture.saved(helper).contains("remember the tests"));
+}
+
+#[tokio::test]
+async fn a_helper_sends_a_note_to_the_session_that_gave_it_its_task() {
+    let fixture = Fixture::new().await;
+    fixture.agent("outer", "tools = ['read', 'session_send']\n");
+    let note = json!({ "session_id": fixture.chat, "note": "half done" });
+    fixture.sends(vec![send("outer", "outer")], move |asked| {
+        match (asked.helper, asked.begins("outer")) {
+            (true, true) => Answer::Calls(vec![(SEND, note.clone())]),
+            _ => Answer::Says("done"),
+        }
+    });
+    let turn = fixture.say(json!({})).await;
+    fixture.is(turn, Done).await;
+    let chat = fixture.chat;
+    let notes = wait_for("a note", async || {
+        Some(notes_of(&fixture, chat).await).filter(|notes| !notes.is_empty())
+    })
+    .await;
+    assert_eq!(notes[0].result.as_deref(), Some("half done"));
+    let outer = fixture.tasks().await.remove(0);
+    assert_eq!(notes[0].from_session, outer.to_session);
+}
+
+#[tokio::test]
+async fn a_note_is_refused_to_a_session_that_the_sender_cannot_reach() {
+    let fixture = Fixture::new().await;
+    let helper = a_done_helper(&fixture).await;
+    let stranger = SessionId::new_v4();
+    let long = "x".repeat(TASK_BYTES + 1);
+    let both = json!({ "session_id": helper, "note": "n", "text": "t" });
+    let args = |fields: Value| with(json!({ "session_id": helper }), fields);
+    for (call, reason) in [
+        (
+            args(json!({ "note": "n", "session_id": stranger })),
+            "no helper and no sender",
+        ),
+        (
+            args(json!({ "note": "n", "session_id": fixture.chat })),
+            "no helper and no sender",
+        ),
+        (
+            args(json!({ "note": "n", "session_id": "nobody" })),
+            "no helper and no sender",
+        ),
+        (
+            args(json!({ "note": long })),
+            "`note` can have at most 32768 bytes",
+        ),
+        (both, "not both"),
+        (args(json!({})), "give `text`, or `note`"),
+        (args(json!({ "note": "" })), "give `text`, or `note`"),
+        (
+            args(json!({ "note": "n", "reply_to": "q" })),
+            "`reply_to` goes with `text`",
+        ),
+        (json!({ "note": "n" }), "name the `session_id`"),
+    ] {
+        fixture.sends(vec![(SEND, call)], |_| Answer::Says("done"));
+        fixture.say(json!({})).await;
+        let saved = fixture.saved(fixture.chat);
+        assert!(saved.contains(reason), "{reason}: {saved}");
+    }
+    assert!(notes_of(&fixture, helper).await.is_empty());
+    assert!(notes_of(&fixture, stranger).await.is_empty());
+    assert_eq!(fixture.tasks().await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_empty_note_counts_as_absent_beside_a_task() {
+    let fixture = Fixture::new().await;
+    let call = json!({ "agent": "reader", "text": "work", "note": " " });
+    fixture.agent("reader", "tools = ['read']\n");
+    fixture.sends(vec![(SEND, call)], |_| Answer::Says("done"));
+    let turn = fixture.say(json!({})).await;
+    fixture.is(turn, Done).await;
+    let tasks = fixture.tasks().await;
+    assert_eq!(tasks.len(), 1);
+    assert!(notes_of(&fixture, tasks[0].to_session.unwrap())
+        .await
+        .is_empty());
+}
+
 /// What a person writes meanwhile has the results. Then no wake is left, and the message
 /// that waited for them is over.
 #[tokio::test]
