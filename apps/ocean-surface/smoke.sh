@@ -50,8 +50,11 @@ SSE_LOG="$(mktemp)"
 curl -sN -m 20 "$DAEMON/v1/agent/events" > "$SSE_LOG" 2>&1 &
 SSE_PID=$!
 sleep 1
+# A fresh id per turn lets the daemon recover a lost answer instead of starting again.
+MESSAGE_ID="$(uuidgen 2>/dev/null || python3 -c 'import uuid;print(uuid.uuid4())' 2>/dev/null || true)"
+[ -n "$MESSAGE_ID" ] || bad "could not mint a message_id (need uuidgen or python3)"
 TURN="$(curl -s -m 20 -X POST "$DAEMON/v1/agent/turns" -H 'Content-Type: application/json' \
-  -d '{"prompt":"reply with exactly: smoke ok","cwd":"/tmp"}' 2>/dev/null)"
+  -d '{"message_id":"'"$MESSAGE_ID"'","prompt":"reply with exactly: smoke ok","cwd":"/tmp"}' 2>/dev/null)"
 sleep 8
 kill "$SSE_PID" 2>/dev/null
 if echo "$TURN" | grep -q '"ok":true'; then ok "POST /v1/agent/turns accepted"; else bad "turn POST → $TURN"; fi
