@@ -3,8 +3,36 @@
 
 use std::future::Future;
 
-use ocean_protocol::{AnswerShape, Context, FailureClass, Message, StreamOptions, Usage};
+use ocean_protocol::{
+    AnswerShape, Context, FailureClass, Message, StreamOptions, ThinkingLevel, Usage,
+};
 use serde::de::DeserializeOwned;
+
+use crate::{read_reply, AgentRuntime, Asker};
+
+impl AgentRuntime {
+    /// [`Self::complete_shaped`] with a thinking level for this one call; `None`
+    /// leaves the request as it is. `call` is `(local_only, thinking)`.
+    pub async fn complete_shaped_at<T: DeserializeOwned>(
+        &self,
+        model_spec: &str,
+        system_prompt: &str,
+        user_text: &str,
+        shape: AnswerShape,
+        call: (bool, Option<ThinkingLevel>),
+        asker: Asker,
+    ) -> anyhow::Result<(T, String)> {
+        let (local_only, thinking) = call;
+        let state = &self.state_for_one_call(model_spec, local_only).await?;
+        let mut options = self.request_options(state, local_only, asker);
+        options.reasoning = thinking;
+        let ask = |ctx, options| async move {
+            read_reply(self.stream_once(state, &ctx, &options).await?).await
+        };
+        let answer = shaped_answer(shape, system_prompt, user_text, options, ask).await?;
+        Ok((answer.0, state.model.id.clone()))
+    }
+}
 
 /// Ask for an answer of `shape`. The provider enforces it if it can. An answer that
 /// is not one, or a provider that refuses to be asked like that, gets one more try.
