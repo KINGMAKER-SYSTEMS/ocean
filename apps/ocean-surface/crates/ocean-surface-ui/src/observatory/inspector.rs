@@ -1,6 +1,6 @@
 use leptos::prelude::*;
 
-use super::domain::{short_id, ExecutionPhase, ObservatoryState, TruthProvenance};
+use super::domain::{short_id, ObservatoryState, TruthProvenance};
 
 #[component]
 pub fn ExecutionInspector(
@@ -86,79 +86,6 @@ pub fn ExecutionInspector(
     }
 }
 
-#[component]
-pub fn SemanticExecutionList(
-    state: RwSignal<ObservatoryState>,
-    selected: RwSignal<Option<String>>,
-) -> impl IntoView {
-    let nodes = Memo::new(move |_| state.get().nodes.into_values().collect::<Vec<_>>());
-    view! {
-        <div class="ocean-floor__semantic" aria-label="Execution list">
-            <div class="ocean-floor__semantic-head">
-                <h2>"Executions"</h2>
-                <span>{move || format!("{} tracked", state.get().nodes.len())}</span>
-            </div>
-            <Show
-                when=move || !state.get().nodes.is_empty()
-                fallback=|| view! {
-                    <div class="ocean-floor__empty">
-                        <strong>"The floor is quiet."</strong>
-                        <span>"Start an Ocean turn and its truthful execution state will appear here."</span>
-                    </div>
-                }
-            >
-                <ul class="ocean-floor__execution-list">
-                    <For
-                        each=move || nodes.get()
-                        key=|node| node.execution_id.clone()
-                        children=move |node| {
-                            let execution_id = node.execution_id.clone();
-                            let selected_id = node.execution_id.clone();
-                            let label = node.label();
-                            let detail = node_detail(&node);
-                            let phase = node.phase;
-                            view! {
-                                <li>
-                                    <button
-                                        type="button"
-                                        class="ocean-floor__execution-row"
-                                        class:is-selected=move || selected.get().as_deref() == Some(selected_id.as_str())
-                                        on:click=move |_| selected.set(Some(execution_id.clone()))
-                                    >
-                                        <span class=format!("ocean-floor__lamp is-{}", phase.label().replace(' ', "-")) aria-hidden="true"></span>
-                                        <span class="ocean-floor__execution-copy">
-                                            <strong>{label}</strong>
-                                            <span>{detail}</span>
-                                        </span>
-                                        <span class="ocean-floor__phase-label">{phase.label()}</span>
-                                    </button>
-                                </li>
-                            }
-                        }
-                    />
-                </ul>
-            </Show>
-        </div>
-    }
-}
-
-fn node_detail(node: &super::domain::ExecutionState) -> String {
-    if node.permission_waiting {
-        return "permission waiting".into();
-    }
-    if let Some(tool) = node.tools.values().next() {
-        return format!("using {}", tool.tool_name);
-    }
-    match node.phase {
-        ExecutionPhase::Admitted => "admitted".into(),
-        ExecutionPhase::Running => "running".into(),
-        ExecutionPhase::Finished => "execution complete".into(),
-        ExecutionPhase::Error => "execution error".into(),
-        ExecutionPhase::Canceled => "interrupted".into(),
-        ExecutionPhase::TimedOut => "timed out".into(),
-    }
-}
-
 fn truth_label(truth: TruthProvenance) -> &'static str {
     match truth {
         TruthProvenance::HostObserved => "host observed",
@@ -190,7 +117,7 @@ fn format_duration(duration_millis: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observatory::domain::{ExecutionState, TruthProvenance};
+    use crate::observatory::domain::{ExecutionPhase, ExecutionState, TruthProvenance};
 
     fn node(phase: ExecutionPhase, duration_millis: Option<u64>) -> ExecutionState {
         ExecutionState {

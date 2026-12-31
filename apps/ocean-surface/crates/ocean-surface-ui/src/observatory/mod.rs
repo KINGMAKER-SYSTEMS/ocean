@@ -5,6 +5,7 @@ pub mod layout;
 pub mod reducer;
 pub mod replay;
 pub mod scene;
+pub mod semantic_list;
 pub mod shelf;
 
 use leptos::prelude::*;
@@ -12,8 +13,9 @@ use leptos::prelude::*;
 use crate::daemon::Daemon;
 use adapter::ObservatoryClient;
 use domain::IntegrityState;
-use inspector::{ExecutionInspector, SemanticExecutionList};
+use inspector::ExecutionInspector;
 use scene::FloorScene;
+use semantic_list::SemanticExecutionList;
 use shelf::{attention_shelf, AttentionShelf};
 
 #[component]
