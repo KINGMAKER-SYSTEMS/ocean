@@ -16,7 +16,7 @@ use domain::IntegrityState;
 use inspector::ExecutionInspector;
 use scene::FloorScene;
 use semantic_list::SemanticExecutionList;
-use shelf::{attention_shelf, AttentionShelf};
+use shelf::{attention_shelf, dismiss_attention, AttentionShelf};
 
 #[component]
 pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
@@ -123,15 +123,34 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                                 key=|item| format!("{}:{}", item.execution_id, item.reason)
                                 children=move |item| {
                                     let execution_id = item.execution_id.clone();
+                                    let dismiss_id = item.execution_id.clone();
+                                    let dismiss_reason = item.reason.clone();
+                                    let dismiss_label = format!("Dismiss {}", item.reason.replace('_', " "));
                                     view! {
-                                        <button
-                                            type="button"
-                                            class=format!("ocean-floor__attention-item is-{}", item.priority.label())
-                                            on:click=move |_| selected.set(Some(execution_id.clone()))
-                                        >
-                                            <span class="ocean-floor__priority-shape" aria-hidden="true"></span>
-                                            <span>{item.reason.replace('_', " ")}</span>
-                                        </button>
+                                        <span class="ocean-floor__attention-entry">
+                                            <button
+                                                type="button"
+                                                class=format!("ocean-floor__attention-item is-{}", item.priority.label())
+                                                on:click=move |_| selected.set(Some(execution_id.clone()))
+                                            >
+                                                <span class="ocean-floor__priority-shape" aria-hidden="true"></span>
+                                                <span>{item.reason.replace('_', " ")}</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="ocean-floor__attention-dismiss"
+                                                aria-label=dismiss_label
+                                                on:click=move |_| {
+                                                    client.state.update(|state| {
+                                                        dismiss_attention(
+                                                            &mut state.attention,
+                                                            &dismiss_id,
+                                                            &dismiss_reason,
+                                                        );
+                                                    });
+                                                }
+                                            >"✕"</button>
+                                        </span>
                                     }
                                 }
                             />

@@ -200,6 +200,28 @@
   box-shadow: var(--elev-1);
 }
 
+.ocean-floor__attention-entry {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.ocean-floor__attention-dismiss {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  color: var(--fg-3);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.ocean-floor__attention-dismiss:hover,
+.ocean-floor__attention-dismiss:focus-visible {
+  color: var(--fg-2);
+}
+
 .ocean-floor__priority-shape {
   width: 8px;
   height: 8px;
