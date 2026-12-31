@@ -462,7 +462,7 @@ mod tests {
         // A turn that waits for its session is not held up, and a restart does not
         // take the job for a turn.
         assert_eq!(store.running().unwrap(), []);
-        assert_eq!(store.list(None, None, 10).unwrap(), []);
+        assert_eq!(store.list(None, None, 10, None).unwrap(), []);
         store
             .finish_job(job.id, &end(JobState::Ended), 3_000)
             .unwrap();

@@ -1,0 +1,7 @@
+time:      [12:40] [01-01-26]
+agent:     [ocean-glm] [glm-5.4]
+worktree:  factory/2788-session-messages-add-get-v1-mess-c4a445
+type:      [feature]
+area:      [platform/ocean-os/crates/ocean-daemon, ocean-store, docs/SESSION_MESSAGES.md]
+
+`GET /v1/messages` takes an optional `origin` filter that lists one whole chain: the first message and everything beneath it, newest first, in the same row shape as the other lists, under the same 200-row limit, and combinable with `session`, `state` and `limit`. An unknown origin answers an empty list; a malformed one answers 400. `SessionMessageStore::list` in `ocean-store` gained the `origin` parameter, bound into the `LIST` query as `?4`, so the list still walks `session_messages_created` and never sorts the table. `docs/SESSION_MESSAGES.md` moves `GET /v1/messages?origin=<id>` from `planned` into the `built` route row. Validation: `cargo test --locked -p ocean-store --lib session_messages` (23 passed), `questions` (7) and `jobs` (11); `cargo test --locked -p ocean-daemon --bin ocean-daemon session_messages` (84 passed; `a_message_that_can_never_start_fails_with_the_reason` fails the same way on the untouched base and is not touched here), including the new `the_list_of_one_origin_holds_that_chain_only`, which proves a second chain is excluded; `cargo clippy --locked -p ocean-store -p ocean-daemon --bin ocean-daemon --lib -- -D warnings`, `cargo fmt --check` and `cargo xtask docs-check` (PASS).

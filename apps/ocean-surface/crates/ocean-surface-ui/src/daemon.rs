@@ -2472,6 +2472,9 @@ pub struct Daemon {
     permission_stream_ready: RwSignal<Option<(String, u64)>>,
     permission_revision: RwSignal<u64>,
     planner_stream_sources: send_wrapper::SendWrapper<Rc<RefCell<PlannerStreamSources>>>,
+    /// The message id of the planner turn last submitted, with its session. A
+    /// Retry of the same plan reuses it so the daemon starts nothing twice.
+    planner_turn_id: send_wrapper::SendWrapper<Rc<RefCell<Option<(String, String)>>>>,
     /// Explicit handles for the two browser EventSource transports. A generation
     /// guard prevents stale events from mutating state, but cannot wake an idle
     /// stream; closing these on focus change releases the browser connection
@@ -3067,6 +3070,7 @@ impl Daemon {
             planner_stream_sources: send_wrapper::SendWrapper::new(Rc::new(RefCell::new(
                 PlannerStreamSources::default(),
             ))),
+            planner_turn_id: send_wrapper::SendWrapper::new(Rc::new(RefCell::new(None))),
             #[cfg(target_arch = "wasm32")]
             agent_event_source: Arc::new(Mutex::new(None)),
             #[cfg(target_arch = "wasm32")]
@@ -3176,6 +3180,7 @@ impl Daemon {
             planner_stream_sources: send_wrapper::SendWrapper::new(Rc::new(RefCell::new(
                 PlannerStreamSources::default(),
             ))),
+            planner_turn_id: send_wrapper::SendWrapper::new(Rc::new(RefCell::new(None))),
             #[cfg(target_arch = "wasm32")]
             agent_event_source: Arc::new(Mutex::new(None)),
             #[cfg(target_arch = "wasm32")]
@@ -6260,7 +6265,10 @@ impl Daemon {
             }
         });
         self.streaming.set(true);
-        let message_id = new_id();
+        let message_id = {
+            let mut last = self.planner_turn_id.borrow_mut();
+            planner_turn_message_id(&mut last, session_id, new_id)
+        };
         let body = planner_turn_request(
             &message_id,
             markdown,
@@ -7990,8 +7998,25 @@ impl PermissionSnapshotSource for DaemonPermissionSnapshotSource<'_> {
     }
 }
 
+/// The message id of a planner turn. Each plan has its own session, so the id
+/// is minted once per session and a Retry of the same plan sends it again.
+fn planner_turn_message_id(
+    last: &mut Option<(String, String)>,
+    session_id: &str,
+    mint: impl FnOnce() -> String,
+) -> String {
+    if let Some((session, id)) = last.as_ref() {
+        if session == session_id {
+            return id.clone();
+        }
+    }
+    let id = mint();
+    *last = Some((session_id.to_string(), id.clone()));
+    id
+}
+
 /// The turn request of a voice planner turn. It carries a message id minted per
-/// turn, so the daemon saves the message and a repeat after a lost answer does
+/// plan, so the daemon saves the message and a repeat after a lost answer does
 /// not run again.
 fn planner_turn_request<'a>(
     message_id: &'a str,
@@ -12583,6 +12608,21 @@ mod tests {
             !src.contains(wiring.as_str()),
             "the browser-guidance wiring must stay removed",
         );
+    }
+
+    #[test]
+    fn planner_retry_reuses_the_message_id_and_a_new_plan_gets_a_new_one() {
+        let mut last = None;
+        let mut next = 0;
+        let mut mint = || {
+            next += 1;
+            format!("id-{next}")
+        };
+        let first = planner_turn_message_id(&mut last, "s1", &mut mint);
+        let retry = planner_turn_message_id(&mut last, "s1", &mut mint);
+        assert_eq!(first, retry);
+        let other = planner_turn_message_id(&mut last, "s2", &mut mint);
+        assert_ne!(first, other);
     }
 
     #[test]

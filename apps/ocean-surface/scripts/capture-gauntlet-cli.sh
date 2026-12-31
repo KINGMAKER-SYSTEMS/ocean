@@ -50,19 +50,25 @@ if command -v "$OCEAN_BIN" &>/dev/null && [ "$OCEAN_BIN" != "curl" ]; then
     --prompt "Show me the full Leptos Gauntlet — every block type, component kind, and layout the agent can render." \
     > "$OUTFILE" 2>&1
 else
-  # Fallback: use curl to POST the turn, then poll events
+  # Fallback: use curl to POST the turn, then read it back by its message id.
+  MESSAGE_ID="$(uuidgen 2>/dev/null || python3 -c 'import uuid;print(uuid.uuid4())' 2>/dev/null || true)"
+  if [ -z "$MESSAGE_ID" ]; then
+    echo "❌ Could not mint a message_id (need uuidgen or python3)."
+    exit 1
+  fi
   curl -s -X POST "$DAEMON_URL/v1/agent/turns" \
     -H "Content-Type: application/json" \
     -d "{
+      \"message_id\": \"$MESSAGE_ID\",
       \"session_id\": \"$SESSION_ID\",
       \"prompt\": \"Show me the full Leptos Gauntlet — every block type, component kind, and layout the agent can render.\",
       \"cwd\": \"$(pwd)\",
       \"model\": \"claude-sonnet-4-6\"
     }" > /tmp/ocean_turn_resp.json 2>&1
 
-  # Extract turn_id
-  TURN_ID=$(grep -o '"turn_id":"[^"]*"' /tmp/ocean_turn_resp.json | head -1 | cut -d'"' -f4)
-  echo "📝 Turn ID: $TURN_ID"
+  echo "📝 Message ID: $MESSAGE_ID"
+  curl -s "$DAEMON_URL/v1/messages/$MESSAGE_ID" 2>/dev/null | head -c 400 || true
+  echo
 
   # Poll events for a few seconds to collect the full response
   echo "⏳ Waiting for response…"
