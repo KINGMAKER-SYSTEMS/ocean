@@ -11,6 +11,7 @@ use ocean_protocol::Usage;
 /// One worker answer and the usage the provider reported for it, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
+    /// Empty when the model answered without text but the provider reported usage.
     pub text: String,
     /// `(input, output)` tokens as reported; `None` when the provider said nothing.
     pub reported: Option<(u64, u64)>,
