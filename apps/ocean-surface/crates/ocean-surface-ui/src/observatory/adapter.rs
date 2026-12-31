@@ -43,6 +43,8 @@ pub struct ObservatoryClient {
     pub connection: RwSignal<ConnectionState>,
     pub loading: RwSignal<bool>,
     generation: RwSignal<u64>,
+    /// Generation of the connect loop currently running, if any.
+    running: RwSignal<Option<u64>>,
 }
 
 impl ObservatoryClient {
@@ -52,6 +54,7 @@ impl ObservatoryClient {
             connection: RwSignal::new(ConnectionState::Connecting),
             loading: RwSignal::new(true),
             generation: RwSignal::new(0),
+            running: RwSignal::new(None),
         }
     }
 
@@ -63,105 +66,114 @@ impl ObservatoryClient {
                 *generation
             })
             .unwrap_or(0);
+        self.running.set(Some(generation));
         spawn_local(async move {
-            loop {
-                if self.generation.get_untracked() != generation {
+            self.run_connect(base_url, generation).await;
+            // A newer loop owns the marker; only clear our own.
+            if self.running.get_untracked() == Some(generation) {
+                self.running.set(None);
+            }
+        });
+    }
+
+    async fn run_connect(self, base_url: RwSignal<String>, generation: u64) {
+        loop {
+            if self.generation.get_untracked() != generation {
+                break;
+            }
+            self.connection.set(ConnectionState::Connecting);
+            let base = base_url.get_untracked();
+            if let Err(error) = self.fetch_snapshot(&base).await {
+                let unsupported = error.is_unsupported();
+                self.fail(error);
+                if unsupported {
+                    // Retrying cannot add routes; a Refresh starts over.
                     break;
                 }
-                self.connection.set(ConnectionState::Connecting);
-                let base = base_url.get_untracked();
-                if let Err(error) = self.fetch_snapshot(&base).await {
-                    let unsupported = error.is_unsupported();
-                    self.fail(error);
-                    if unsupported {
-                        // Retrying cannot add routes; a Refresh starts over.
-                        break;
-                    }
+                gloo_timers::future::TimeoutFuture::new(2_000).await;
+                continue;
+            }
+            let cursor = self.state.get_untracked().cursor;
+            let stream_url = endpoint(&base, &format!("/v1/observatory/events?after={cursor}"));
+            let mut source = match EventSource::new(&stream_url) {
+                Ok(source) => source,
+                Err(error) => {
+                    self.fail(FetchError::Network(format!(
+                        "event stream unavailable: {error}"
+                    )));
                     gloo_timers::future::TimeoutFuture::new(2_000).await;
                     continue;
                 }
-                let cursor = self.state.get_untracked().cursor;
-                let stream_url = endpoint(&base, &format!("/v1/observatory/events?after={cursor}"));
-                let mut source = match EventSource::new(&stream_url) {
-                    Ok(source) => source,
-                    Err(error) => {
-                        self.fail(FetchError::Network(format!(
-                            "event stream unavailable: {error}"
-                        )));
-                        gloo_timers::future::TimeoutFuture::new(2_000).await;
-                        continue;
-                    }
+            };
+            let message = match source.subscribe("message") {
+                Ok(stream) => stream,
+                Err(error) => {
+                    self.fail(FetchError::Network(format!(
+                        "event stream unavailable: {error}"
+                    )));
+                    gloo_timers::future::TimeoutFuture::new(2_000).await;
+                    continue;
+                }
+            };
+            let reset = match source.subscribe("reset") {
+                Ok(stream) => stream,
+                Err(error) => {
+                    self.fail(FetchError::Network(format!(
+                        "reset stream unavailable: {error}"
+                    )));
+                    gloo_timers::future::TimeoutFuture::new(2_000).await;
+                    continue;
+                }
+            };
+            self.connection.set(ConnectionState::Live);
+            self.loading.set(false);
+            let mut stream = futures_util::stream::select(message, reset);
+            let mut needs_snapshot = false;
+            while let Some(frame) = stream.next().await {
+                if self.generation.get_untracked() != generation {
+                    source.close();
+                    return;
+                }
+                let Ok((event_name, message)) = frame else {
+                    break;
                 };
-                let message = match source.subscribe("message") {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        self.fail(FetchError::Network(format!(
-                            "event stream unavailable: {error}"
-                        )));
-                        gloo_timers::future::TimeoutFuture::new(2_000).await;
-                        continue;
-                    }
+                if event_name == "reset" {
+                    needs_snapshot = true;
+                    break;
+                }
+                let Some(data) = message.data().as_string() else {
+                    continue;
                 };
-                let reset = match source.subscribe("reset") {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        self.fail(FetchError::Network(format!(
-                            "reset stream unavailable: {error}"
-                        )));
-                        gloo_timers::future::TimeoutFuture::new(2_000).await;
-                        continue;
-                    }
-                };
-                self.connection.set(ConnectionState::Live);
-                self.loading.set(false);
-                let mut stream = futures_util::stream::select(message, reset);
-                let mut needs_snapshot = false;
-                while let Some(frame) = stream.next().await {
-                    if self.generation.get_untracked() != generation {
-                        source.close();
-                        return;
-                    }
-                    let Ok((event_name, message)) = frame else {
-                        break;
-                    };
-                    if event_name == "reset" {
-                        needs_snapshot = true;
-                        break;
-                    }
-                    let Some(data) = message.data().as_string() else {
-                        continue;
-                    };
-                    match serde_json::from_str::<EventEnvelope>(&data) {
-                        Ok(event) => {
-                            self.state.update(|state| {
-                                *state = apply(state.clone(), event);
-                            });
-                            if matches!(
-                                self.state.get_untracked().integrity,
-                                IntegrityState::Gap | IntegrityState::Stale
-                            ) {
-                                needs_snapshot = true;
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            log::warn!("unparseable Observatory frame: {error}");
+                match serde_json::from_str::<EventEnvelope>(&data) {
+                    Ok(event) => {
+                        self.state.update(|state| {
+                            *state = apply(state.clone(), event);
+                        });
+                        if matches!(
+                            self.state.get_untracked().integrity,
+                            IntegrityState::Gap | IntegrityState::Stale
+                        ) {
+                            needs_snapshot = true;
+                            break;
                         }
                     }
+                    Err(error) => {
+                        log::warn!("unparseable Observatory frame: {error}");
+                    }
                 }
-                source.close();
-                if needs_snapshot {
-                    self.connection.set(ConnectionState::Resyncing);
-                    let _ = self.fetch_snapshot(&base).await;
-                } else {
-                    self.connection.set(ConnectionState::Offline);
-                    self.state.update(|state| {
-                        state.integrity = IntegrityState::Disconnected;
-                    });
-                }
-                gloo_timers::future::TimeoutFuture::new(1_200).await;
             }
-        });
+            source.close();
+            if needs_snapshot {
+                self.connection.set(ConnectionState::Resyncing);
+                let _ = self.fetch_snapshot(&base).await;
+            } else {
+                self.connection.set(ConnectionState::Offline);
+                self.state.update(|state| {
+                    state.integrity = IntegrityState::Disconnected;
+                });
+            }
+            gloo_timers::future::TimeoutFuture::new(1_200).await;
+        }
     }
 
     pub fn stop(self) {
@@ -170,6 +182,15 @@ impl ObservatoryClient {
     }
 
     pub fn refresh(self, base_url: RwSignal<String>) {
+        if !loop_is_running(
+            self.running.get_untracked(),
+            self.generation.get_untracked(),
+        ) {
+            // The loop ended (unsupported daemon, stop): start over with a
+            // snapshot and the live stream, as `connect` does.
+            self.connect(base_url);
+            return;
+        }
         let base = base_url.get_untracked();
         spawn_local(async move {
             self.connection.set(ConnectionState::Resyncing);
@@ -302,6 +323,11 @@ impl ObservatoryClient {
     }
 }
 
+/// The connect loop of the current generation is still running.
+fn loop_is_running(running: Option<u64>, generation: u64) -> bool {
+    running == Some(generation)
+}
+
 fn endpoint(base: &str, path: &str) -> String {
     if base.trim().is_empty() {
         path.to_owned()
@@ -312,7 +338,16 @@ fn endpoint(base: &str, path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::endpoint;
+    use super::{endpoint, loop_is_running};
+
+    #[test]
+    fn refresh_restarts_only_a_stopped_connect_loop() {
+        assert!(loop_is_running(Some(3), 3));
+        // Loop exited after an unsupported answer.
+        assert!(!loop_is_running(None, 3));
+        // Stopped or superseded by a newer generation.
+        assert!(!loop_is_running(Some(2), 3));
+    }
 
     #[test]
     fn endpoint_preserves_same_origin_and_direct_daemon_paths() {

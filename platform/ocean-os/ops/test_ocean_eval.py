@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 
 import ocean_eval as runner
@@ -471,9 +472,19 @@ class DaemonTurnMessageIdTest(unittest.TestCase):
     def test_each_turn_sends_a_fresh_message_id_and_a_repost_reuses_it(self):
         with tempfile.TemporaryDirectory() as scratch:
             first = self.post(Path(scratch) / "turn")["message_id"]
-            self.assertTrue(first)
+            self.assertEqual(str(uuid.UUID(first)), first)
             self.assertEqual(self.post(Path(scratch) / "turn")["message_id"], first)
             self.assertNotEqual(self.post(Path(scratch) / "readback")["message_id"], first)
+
+    def test_a_stored_eval_id_is_replaced_with_a_uuid(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch) / "turn"
+            folder.mkdir()
+            (folder / "message_id").write_text("eval-" + "a" * 32)
+            sent = self.post(folder)["message_id"]
+            uuid.UUID(sent)
+            self.assertEqual((folder / "message_id").read_text(), sent)
+            self.assertEqual(self.post(folder)["message_id"], sent)
 
 
 class ComputerUseTasksTest(unittest.TestCase):

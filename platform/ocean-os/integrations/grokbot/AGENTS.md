@@ -35,8 +35,10 @@ agent runtime or core scheduler.
   occupied holds, including after restart. Every dispatch sends a `message_id`
   derived from the job id and operation key and stored with the job; `refresh`
   may re-post that same request with the same id, which the daemon answers with
-  the first turn and starts nothing new. Never replay a dispatch under a new id
-  or release an unidentified hold; a job without a stored id stays held.
+  the first turn and starts nothing new. A stored id that is not a UUID was never
+  accepted by the daemon and is replaced with a fresh one before re-dispatch.
+  Never replay a dispatch under a new id or release an unidentified hold; a job
+  without a stored id stays held.
 - Never mark cancellation terminal merely from its ACK, or steering consumed
   merely from acceptance. Steering is session-scoped, not an atomic request fence.
 - Only matching request/session truth updates tracked state. Latest output must
