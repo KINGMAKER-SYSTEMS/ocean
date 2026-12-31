@@ -44,6 +44,11 @@ pub struct DaemonConfig {
     /// activates the post-turn advisor observer. The special `voice` role is the
     /// default for spoken turns and call answers that pick no model themselves, and `helper`
     /// for helpers whose agent names none.
+    /// A value may also name another role: with `slow = "anthropic/claude-opus-4"`
+    /// and `advisor = "slow"`, the advisor runs on anthropic/claude-opus-4. The
+    /// chain resolves once at config load, through any number of roles; a cycle is
+    /// detected with a visited set, and every role whose chain meets one is dropped
+    /// from the table — it behaves like an unknown role — with one `warn` naming them.
     /// Absent/empty `[roles]` →
     /// behavior is 100% unchanged and the advisor is off (zero cost).
     pub roles: HashMap<String, String>,
@@ -487,6 +492,47 @@ impl DaemonConfig {
     pub fn advisor_model(&self) -> Option<&str> {
         self.role_model("advisor")
     }
+}
+
+/// Resolve `[roles]` values that name another role through that role, once at
+/// config load: a value that is exactly the name of another key resolves to what
+/// that key resolves to, transitively; a value that names no role is unchanged. A
+/// cycle (`a = "b"` and `b = "a"`, or `a = "a"`) is detected with a visited set:
+/// every role whose chain meets one is dropped from the table — it then behaves
+/// like an unknown role — and one `warn` names them. The walk never hangs and
+/// never panics.
+pub(crate) fn resolve_role_aliases(roles: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut resolved = HashMap::with_capacity(roles.len());
+    let mut dropped: Vec<&str> = Vec::new();
+    for role in roles.keys() {
+        match follow_role_chain(roles, role) {
+            Some(target) => {
+                resolved.insert(role.clone(), target);
+            }
+            None => dropped.push(role.as_str()),
+        }
+    }
+    if !dropped.is_empty() {
+        dropped.sort_unstable();
+        tracing::warn!(
+            roles = %dropped.join(", "),
+            "[roles] cycle: these roles resolve through each other in a loop and are left unresolved"
+        );
+    }
+    resolved
+}
+
+/// The alias `start` resolves to, or `None` when its chain meets a cycle.
+fn follow_role_chain(roles: &HashMap<String, String>, start: &str) -> Option<String> {
+    let mut visited = HashSet::from([start]);
+    let mut current = roles.get(start)?;
+    while let Some(next) = roles.get(current.as_str()) {
+        if !visited.insert(next.as_str()) {
+            return None;
+        }
+        current = next;
+    }
+    Some(current.clone())
 }
 
 /// The `[mcp]` table, holding the `[[mcp.server]]` array.
@@ -1031,6 +1077,59 @@ mod tests {
         assert_eq!(cfg.role_model("nope"), None);
         // The advisor switch is derived from the same table.
         assert_eq!(cfg.advisor_model(), Some("anthropic/claude-sonnet-4"));
+    }
+
+    #[test]
+    fn a_role_may_name_another_role_and_resolves_through_it() {
+        let cfg = read(
+            r#"
+            [roles]
+            slow = "anthropic/claude-opus-4"
+            advisor = "slow"
+            helper = "fast"
+            fast = "deepseek/deepseek-v4-flash"
+            "#,
+        );
+        // The issue's table: the advisor runs on what `slow` names.
+        assert_eq!(cfg.role_model("advisor"), Some("anthropic/claude-opus-4"));
+        assert_eq!(cfg.advisor_model(), Some("anthropic/claude-opus-4"));
+        assert_eq!(cfg.role_model("helper"), Some("deepseek/deepseek-v4-flash"));
+        // A value that names no role is unchanged.
+        assert_eq!(cfg.role_model("slow"), Some("anthropic/claude-opus-4"));
+    }
+
+    #[test]
+    fn a_role_chain_resolves_transitively() {
+        let cfg = read(
+            r#"
+            [roles]
+            one = "two"
+            two = "three"
+            three = "anthropic/claude-opus-4"
+            "#,
+        );
+        assert_eq!(cfg.role_model("one"), Some("anthropic/claude-opus-4"));
+        assert_eq!(cfg.role_model("two"), Some("anthropic/claude-opus-4"));
+    }
+
+    #[test]
+    fn a_role_cycle_is_dropped_without_hanging() {
+        let cfg = read(
+            r#"
+            [roles]
+            a = "b"
+            b = "a"
+            self = "self"
+            into = "a"
+            fine = "anthropic/claude-opus-4"
+            "#,
+        );
+        // Every role whose chain meets the cycle is gone: it behaves like an unknown role.
+        for dropped in ["a", "b", "self", "into"] {
+            assert_eq!(cfg.role_model(dropped), None);
+        }
+        // Roles that resolve are untouched.
+        assert_eq!(cfg.role_model("fine"), Some("anthropic/claude-opus-4"));
     }
 
     #[test]
