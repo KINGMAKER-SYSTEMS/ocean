@@ -206,6 +206,7 @@ pub(super) async fn longhouse_demo(State(state): State<AppState>) -> Json<serde_
             topic_id,
             decision: prop_a,
             by: steward,
+            tokens: None,
         });
         sleep(Duration::from_millis(400)).await;
         emit(LonghouseEvent::TopicClosed { topic_id });

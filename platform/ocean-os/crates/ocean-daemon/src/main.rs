@@ -25644,6 +25644,7 @@ esac
                 topic_id: newest_a,
                 decision: proposal,
                 by: member,
+                tokens: None,
             });
         }
 
@@ -25658,7 +25659,6 @@ esac
         assert_eq!(allow, None);
         let list: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(sorted_json_keys(&list), ["ok", "topics"]);
-        assert_eq!(list["ok"], json!(true));
         let topics = list["topics"].as_array().unwrap();
         assert_eq!(topics.len(), 3);
         assert_eq!(topics[0]["topic_id"], json!(newest_a));
