@@ -1658,6 +1658,16 @@ detected with a visited set: every role whose chain meets one is left unresolved
 role is, and one warning in the daemon log names them; the load never hangs. A value that is not
 another role's name is the model alias, unchanged.
 
+A role's value may end in `:<level>`, where the level is `off`, `minimal`, `low`, `medium`, `high`,
+`xhigh` or `max`: with `slow = "anthropic/claude-opus-4:high"`, a turn run with `role = "slow"`
+goes to anthropic/claude-opus-4 at thinking level high, unless the turn sets a level itself. The
+suffix is cut at config load and the alias resolves as above, so `advisor = "slow:low"` runs the
+advisor on the same model at level low. When a role names another role and both carry a suffix,
+the referring role's wins; without its own, it takes the one it names. A turn that names a
+`model_id`, and an advisor whose per-turn control names a model, take no level from a role. Any
+other text after a colon (`llama3:8b`) stays part of the alias, and one warning in the daemon log
+names the roles that have one.
+
 With `session_ask` in its `tools`, a helper may ask the chat something and wait up to a
 day for the answer. The chat answers itself or asks you first. The time that the helper
 has for its task stands still meanwhile.
