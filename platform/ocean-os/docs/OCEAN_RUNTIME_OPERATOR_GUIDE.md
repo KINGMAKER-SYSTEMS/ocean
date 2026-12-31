@@ -1651,6 +1651,13 @@ computers](OPERATIONS.md#chats-that-stay-on-your-own-computers) stays there too,
 a local model: it takes that of the chat if the one in `[roles]` runs elsewhere. An agent with
 `local_only = true` helps only such a chat.
 
+A role's value may also name another role: with `slow = "anthropic/claude-opus-4"` and
+`advisor = "slow"`, the advisor runs on anthropic/claude-opus-4. The chain resolves once at
+config load, through any number of roles. A cycle (`a = "b"` and `b = "a"`, or `a = "a"`) is
+detected with a visited set: every role whose chain meets one is left unresolved, as an unknown
+role is, and one warning in the daemon log names them; the load never hangs. A value that is not
+another role's name is the model alias, unchanged.
+
 With `session_ask` in its `tools`, a helper may ask the chat something and wait up to a
 day for the answer. The chat answers itself or asks you first. The time that the helper
 has for its task stands still meanwhile.

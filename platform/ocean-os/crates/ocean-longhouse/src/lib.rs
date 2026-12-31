@@ -44,6 +44,7 @@ pub mod planner;
 pub mod quorum;
 pub mod registry;
 pub mod replay;
+pub mod tokens;
 
 pub use agent::ModelHandle;
 pub use config::{LonghouseConfig, LonghouseMode};
