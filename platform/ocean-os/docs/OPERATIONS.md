@@ -238,7 +238,8 @@ computers too, also in a room.
 
 Someone with two Codex (or Claude, GLM, Kimi, ...) plans can give Ocean both.
 When the main login is refused for a rate limit, a spent plan or an empty
-balance (HTTP 429 or 402), the same request moves to the next login for that
+balance (HTTP 429 or 402, or Anthropic's 400 for an API organization that is out
+of credit or past its spend limit), the same request moves to the next login for that
 provider with the same model and context, at any round of a turn. The refused
 login rests as described above, a plain rate limit for a minute at least, and
 every later request tries the main login first again once it is over, so work

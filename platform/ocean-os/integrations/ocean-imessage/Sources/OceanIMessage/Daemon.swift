@@ -212,6 +212,9 @@ private struct TurnResponse: Decodable {
     let ok: Bool
     let turn_id: String
     let session_id: String
+    /// Echo of the request's `message_id`. A daemon that does not know the
+    /// field leaves it out.
+    let message_id: String?
 }
 
 /// Content may reach only the configured local daemon origin, so a redirect is
@@ -304,6 +307,7 @@ struct OceanDaemonClient: Sendable {
             }
         }
 
+        let messageID = turnMessageID(forMessage: message.id)
         var body: [String: Any] = [
             "prompt": turnPrompt(member: member, text: message.text, nonce: UUID().uuidString),
             "cwd": config.cwd,
@@ -315,6 +319,9 @@ struct OceanDaemonClient: Sendable {
             // preflight above without replacing it.
             "require_named_agent": true,
             "advisor": ["enabled": false],
+            // One id per iMessage: a request that goes again returns the first
+            // turn and starts nothing new.
+            "message_id": messageID,
         ]
         if let resumed { body["session_id"] = resumed }
 
@@ -323,11 +330,26 @@ struct OceanDaemonClient: Sendable {
         request.timeoutInterval = 20
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        guard let (data, response) = try? await session.data(for: request),
+        // The same bytes go both times: the daemon refuses an id that comes
+        // with a different request.
+        var sent = try? await session.data(for: request)
+        var repeated = false
+        if sent == nil {
+            // No answer: the daemon may still have accepted the turn.
+            repeated = true
+            sent = try? await session.data(for: request)
+        }
+        guard let (data, response) = sent,
               let http = response as? HTTPURLResponse, isAcceptedDaemonTurnStatus(http.statusCode),
               let turn = try? JSONDecoder().decode(TurnResponse.self, from: data), turn.ok,
               UUID(uuidString: turn.session_id) != nil, UUID(uuidString: turn.turn_id) != nil
         else { throw BridgeError.daemonFailure }
+        if repeated, turn.message_id?.lowercased() != messageID {
+            // A daemon that ignores the id started a second turn. Stop it
+            // rather than answer from a turn that may not be the first.
+            await cancelTurn(turn.turn_id)
+            throw BridgeError.daemonFailure
+        }
 
         let timeout = config.turnTimeout
         do {

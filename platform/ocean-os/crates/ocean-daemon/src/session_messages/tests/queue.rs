@@ -737,6 +737,40 @@ async fn a_chat_goes_on_with_its_own_turn_before_a_queued_message() {
     assert!(prompts[0].starts_with(CONTINUATION_MARKER) && prompts[1] == "queued");
 }
 
+/// A person takes a turn back as it ends, while a message is queued for the chat. The
+/// undo goes first: the message starts only once the undo is over.
+#[tokio::test]
+async fn an_undo_goes_before_the_next_queued_message_of_the_chat() {
+    let mut fixture = Fixture::new().await;
+    fixture.model(ALL);
+    let session = fixture.session(Uuid::new_v4(), None);
+    let before = fixture.turns_started();
+    let turn = fixture.state.runtime.session_operation(session).await;
+    let id = fixture.enqueue(fixture.task(session, "queued")).await;
+    fixture.dispatch();
+    fixture.falls_asleep().await;
+    // The person asks as the turn ends, and the undo runs under the chat's lease.
+    let messages = Arc::clone(&fixture.state.session_messages);
+    let pending = messages.undo_pending(session);
+    drop(turn);
+    fixture.falls_asleep().await;
+    let undo = fixture.state.runtime.session_operation(session).await;
+    fixture.falls_asleep().await;
+    assert_eq!(
+        fixture.turns_started(),
+        before,
+        "it ran on what the person takes back"
+    );
+    let queued = (SessionMessageState::Queued, None);
+    assert_eq!(fixture.state_of(id).await, queued);
+    // Only now does the queue go on.
+    drop(undo);
+    drop(pending);
+    assert_eq!(fixture.over(id).await.state, SessionMessageState::Done);
+    assert_eq!(fixture.turns_started(), before + 1);
+    assert_eq!(fixture.prompts(session).last(), Some(&"queued".to_string()));
+}
+
 #[tokio::test]
 async fn a_daemon_on_a_copy_of_the_table_runs_nothing() {
     let mut fixture = Fixture::new().await;
