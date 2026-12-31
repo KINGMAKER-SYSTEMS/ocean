@@ -985,3 +985,16 @@
   margin: 0 auto;
   aspect-ratio: 9 / 16;
 }
+
+.ocean-floor__attention-more {
+    flex: none;
+    color: var(--fg-3);
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.ocean-floor__attention-empty {
+    margin: 0;
+    color: var(--fg-3);
+    font-size: 12px;
+}
