@@ -149,6 +149,7 @@ pub use room_retirement::{
 };
 pub use session_messages::{
     DueMessages, Enqueued, SessionMessage, SessionMessageState, SessionMessageStore, StopMessages,
+    NOTE_DAYS,
 };
 pub use usage::{LoginReadings, UsageDatabase, UsageReader, USAGE_SCHEMA_VERSION};
 pub use wakes::{Wake, WakeTurn, WAKE_AGAIN_AFTER_MINUTES, WAKE_GATHERS_MS};

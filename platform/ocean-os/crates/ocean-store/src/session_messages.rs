@@ -10,7 +10,10 @@
 //! everything beneath. The daemon decides what a repeat means, what a request and
 //! a result hold and when a turn starts; this store keeps the rows.
 
+mod notes;
 pub(super) mod provider_waits;
+
+pub use notes::NOTE_DAYS;
 
 use std::path::Path;
 
@@ -113,7 +116,7 @@ const LIST: &str = "
            NULL AS body, cancel_ms, kind, from_session, from_turn, parent_id,
            origin, depth, deadline_ms, not_before_ms, reply, NULL AS settings, woken, about
     FROM session_messages
-    WHERE kind NOT IN ('job', 'asked') AND (?1 IS NULL OR to_session = ?1) AND (?2 IS NULL OR state = ?2)
+    WHERE kind NOT IN ('job', 'asked', 'note') AND (?1 IS NULL OR to_session = ?1) AND (?2 IS NULL OR state = ?2)
       AND (?4 IS NULL OR origin = ?4)
     ORDER BY created_ms DESC, rowid DESC LIMIT ?3
 ";
@@ -303,6 +306,9 @@ impl SessionMessage {
     pub const QUESTION: &str = "question";
     /// The kind of a row that tells a session of a question.
     pub const ASKED: &str = "asked";
+    /// The kind of a row that tells a session something and expects nothing back
+    /// (`session_messages/notes.rs`).
+    pub const NOTE: &str = "note";
     pub const OWED: &str = "owed";
     pub const SEEN: &str = "seen";
 

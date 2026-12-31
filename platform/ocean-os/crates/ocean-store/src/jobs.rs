@@ -276,7 +276,7 @@ impl SessionMessageStore {
         let ended = tx
             .prepare(
                 "SELECT id FROM jobs WHERE told = 1 AND state <> 'running' AND finished_ms > ?1
-                 AND (SELECT state FROM session_messages WHERE to_session = jobs.session
+                 AND (SELECT state FROM session_messages WHERE to_session = jobs.session AND kind <> 'note'
                       ORDER BY created_ms DESC, rowid DESC LIMIT 1) IS NOT 'cancelled'",
             )?
             .query_map([now - wakes::WAKES_FOR_MS], |row| row.get(0))?
