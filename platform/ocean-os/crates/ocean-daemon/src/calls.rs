@@ -1,10 +1,10 @@
 //! Call HTTP adapters, LiveKit room tokens, session leases, task wiring and isolated voice turns.
 
 use super::{
-    build_prompt_control, emit_session_changed, turn_log, voice_default_model, AgentSessionId,
-    AppState, BusSink, CancellationToken, DurableTurnGuard, PermissionMode, PromptRequest,
-    SessionId, Uuid,
+    build_prompt_control, emit_session_changed, turn_log, AgentSessionId, AppState, BusSink,
+    CancellationToken, DurableTurnGuard, PermissionMode, PromptRequest, SessionId, Uuid,
 };
+use crate::model_roles::voice_default_model;
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, StatusCode},

@@ -66,6 +66,7 @@ pub fn from_snapshot_preserving_slots(
                 permission_waiting: false,
                 permission_reason: None,
                 model_alias: None,
+                model_rerouted_to: None,
                 floor_slot,
                 started_at: node.started_at,
                 last_cursor: watermark,
@@ -187,6 +188,7 @@ pub fn apply(mut state: ObservatoryState, event: EventEnvelope) -> ObservatorySt
                             permission_waiting: false,
                             permission_reason: None,
                             model_alias: None,
+                            model_rerouted_to: None,
                             floor_slot,
                             started_at: event.occurred_at.clone(),
                             last_cursor: cursor,
@@ -315,17 +317,24 @@ pub fn apply(mut state: ObservatoryState, event: EventEnvelope) -> ObservatorySt
                 .attention
                 .retain(|item| item.execution_id != execution_id);
         }
-        EventPayload::ModelRerouted { reason, .. } => push_attention(
-            &mut state,
-            AttentionItem {
-                execution_id,
-                priority: AttentionPriority::Medium,
-                reason,
-                occurred_at: event.occurred_at,
-                dismissed: false,
-                interrupted: false,
-            },
-        ),
+        EventPayload::ModelRerouted {
+            to_model, reason, ..
+        } => {
+            if let Some(node) = state.nodes.get_mut(&execution_id) {
+                node.model_rerouted_to = Some(to_model);
+            }
+            push_attention(
+                &mut state,
+                AttentionItem {
+                    execution_id,
+                    priority: AttentionPriority::Medium,
+                    reason,
+                    occurred_at: event.occurred_at,
+                    dismissed: false,
+                    interrupted: false,
+                },
+            )
+        }
         EventPayload::TopologyAttestationRejected { reason } => push_attention(
             &mut state,
             AttentionItem {
@@ -548,6 +557,25 @@ mod tests {
             edges: vec![],
             attention: vec![],
         }
+    }
+
+    #[test]
+    fn model_reroute_records_the_new_model_and_the_attention_item() {
+        let state = apply(ObservatoryState::default(), admitted(1, "a"));
+        let mut rerouted = admitted(2, "a");
+        rerouted.kind = EventKind::ModelRerouted;
+        rerouted.payload = EventPayload::ModelRerouted {
+            from_model: "glm-5.4".into(),
+            to_model: "claude-sonnet-5-5".into(),
+            reason: "route unhealthy".into(),
+        };
+        let state = apply(state, rerouted);
+        assert_eq!(
+            state.nodes["a"].model_rerouted_to.as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(state.attention.len(), 1);
+        assert_eq!(state.attention[0].reason, "route unhealthy");
     }
 
     #[test]
