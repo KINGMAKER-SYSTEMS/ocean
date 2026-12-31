@@ -238,6 +238,7 @@ async fn a_question_names_the_tool_and_nothing_else_of_the_call() {
         waits: Vec::new(),
         sessions: SessionOverview::default(),
         logins: vec![login],
+        unsent: Vec::new(),
         now_ms: Utc::now().timestamp_millis(),
     };
     let needs_you = json!(facts.joined(&state.runtime).needs_you);
@@ -360,6 +361,7 @@ async fn a_turn_that_ocean_started_says_so() {
         sessions: SessionOverview::default(),
         logins: Vec::new(),
         waiting: Vec::new(),
+        unsent: Vec::new(),
         now_ms: 0,
     };
     let answer = json!({ "needs_you": facts.joined(&state.runtime).needs_you });
@@ -456,4 +458,94 @@ fn a_helper_says_what_it_does_now() {
         doing(Waiting, Some("question"), None),
         "waits for an answer"
     );
+}
+
+/// A message that no session sent has nobody to be told, so a person hears of it here,
+/// once, until it was seen. One that a session sent is told there instead.
+#[tokio::test]
+async fn a_failed_message_that_no_session_sent_needs_a_person_and_a_sent_one_does_not() {
+    let config = tempfile::tempdir().unwrap();
+    let state = isolated_room_fixture_state(&config);
+    fn shown(answer: &Value, id: RequestId) -> Vec<&Value> {
+        answer["needs_you"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.get("message") == Some(&json!(id)))
+            .collect()
+    }
+    let row = |id: u128, sender: Option<SessionId>, reason: &str, at: i64| SessionMessage {
+        from_label: "grokbot".into(),
+        reason: Some(reason.to_owned()),
+        from_session: sender,
+        started_ms: Some(at - 10),
+        ..SessionMessage::new(RequestId::from_u128(id), None, at - 20)
+    };
+    let now = Utc::now().timestamp_millis();
+    let late = now - 1_000;
+    let long_ago = now - FORGET_AFTER.as_millis() as i64 - 60_000;
+    let sender = Some(SessionId::from_u128(9));
+    let rows = [
+        (
+            row(1, None, SessionMessage::DEADLINE, late),
+            SessionMessageState::Failed,
+            late,
+        ),
+        (
+            row(2, sender, SessionMessage::DEADLINE, late),
+            SessionMessageState::Failed,
+            late,
+        ),
+        (
+            row(3, None, SessionMessage::CANCELLED, late),
+            SessionMessageState::Cancelled,
+            late,
+        ),
+        (
+            row(4, None, SessionMessage::DEADLINE, long_ago),
+            SessionMessageState::Failed,
+            long_ago,
+        ),
+    ];
+    let ids = [rows[0].0.id, rows[1].0.id, rows[2].0.id, rows[3].0.id];
+    state
+        .session_messages
+        .with_store(move |store| {
+            for (row, state, at) in rows {
+                store.insert(&row)?;
+                store.finish(row.id, state, row.reason.as_deref(), Some("{}"), at)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let answer = listed(&state).await;
+    let [entry] = &shown(&answer, ids[0])[..] else {
+        panic!("{answer}")
+    };
+    assert_eq!(entry["kind"], "failed");
+    assert_eq!(entry["chat"], json!(null));
+    assert_eq!(entry["title"], "grokbot");
+    assert_eq!(entry["since_ms"], late);
+    assert_eq!(
+        entry["text"],
+        "A message that no session sent failed: its time ran out."
+    );
+    assert!(
+        ids[1..].iter().all(|id| shown(&answer, *id).is_empty()),
+        "a sent, a cancelled and a forgotten one need nobody here"
+    );
+
+    see(&state, &entry["id"]).await;
+    let answer = listed(&state).await;
+    assert!(shown(&answer, ids[0]).is_empty(), "it was seen");
+    let ended = |at: i64| SessionMessage {
+        finished_ms: Some(at),
+        ..row(1, None, SessionMessage::DEADLINE, at)
+    };
+    assert_ne!(
+        unsent_failure(ended(late)).id,
+        unsent_failure(ended(now - 2_000)).id
+    );
+    assert_eq!(unsent_failure(ended(late)).turn, Some(ids[0]));
 }
