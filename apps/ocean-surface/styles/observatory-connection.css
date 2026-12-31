@@ -1,0 +1,40 @@
+/* Ocean Floor: full-view card shown while the Observatory is unreachable. */
+.ocean-floor__unreachable {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 0;
+  padding: 24px;
+  text-align: center;
+}
+
+.ocean-floor__unreachable strong {
+  color: var(--warn);
+  font-size: 15px;
+}
+
+.ocean-floor__unreachable p {
+  max-width: 60ch;
+  margin: 0;
+  color: var(--fg-2);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.ocean-floor__unreachable button {
+  min-height: 28px;
+  padding: 0 14px;
+  color: var(--fg-2);
+  background: transparent;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.ocean-floor__unreachable button:hover {
+  color: var(--fg);
+  background: var(--bg-hover);
+}

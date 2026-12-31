@@ -1136,7 +1136,8 @@ async fn ask_counted<H: CouncilHandle>(
 ) -> Option<String> {
     let asked = handle.ask(system, user).await?;
     tally.add(asked.reported);
-    Some(asked.text)
+    // An answer without text still cost tokens, but it is no answer.
+    (!asked.text.is_empty()).then_some(asked.text)
 }
 
 /// Stable reviewer order with one representative from every distinct
@@ -1818,6 +1819,8 @@ mod tests {
         Text(&'static str),
         Endorse(&'static str),
         Inhibit(&'static str),
+        /// Answered without text.
+        Empty,
         None,
     }
 
@@ -1837,6 +1840,7 @@ mod tests {
                         "proposal {proposal:?} absent from prompt:\n{user}"
                     ))
                 )),
+                Self::Empty => Some(String::new()),
                 Self::None => None,
             }
         }
@@ -2090,6 +2094,31 @@ mod tests {
             registry.topic(&outcome.topic_id).unwrap().tokens,
             Some(expected)
         );
+    }
+
+    #[tokio::test]
+    async fn empty_answer_with_reported_usage_is_counted_but_is_no_answer() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let handles = vec![
+            ScriptedHandle::new("a", "group-a", [ScriptedReply::Empty], &calls).with_usage(50, 20),
+        ];
+        let req = sequential_request(&["a"], SequentialEvidenceConfig::default(), 3, 10_000);
+        let mut events = Vec::new();
+        convene_with_resolver(
+            req,
+            &FixedClock(0),
+            |event| events.push(event),
+            scripted_resolver(handles),
+        )
+        .await;
+        assert!(events
+            .iter()
+            .all(|event| !matches!(event, LonghouseEvent::Converged { .. })));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LonghouseEvent::Aborted { tokens: Some(t), .. }
+                if *t == TopicTokens { input: 50, output: 20, calls: 1 }
+        )));
     }
 
     #[tokio::test]

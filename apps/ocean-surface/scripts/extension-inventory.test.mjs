@@ -30,6 +30,7 @@ const expected = [
   "call.css",
   "canvas.css",
   "observatory.css",
+  "observatory-connection.css",
   "compact.css",
   "float.css",
 ];
