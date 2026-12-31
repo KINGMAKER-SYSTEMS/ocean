@@ -209,6 +209,33 @@ for (const [path, home] of [
 }
 
 
+// --- both scripts: each turn carries a freshly minted message_id ------------
+
+assert.match(
+  smoke,
+  /MESSAGE_ID="\$\((?:uuidgen|python3)[^\n]*uuid/,
+  'smoke.sh mints a message id per turn',
+);
+assert.ok(
+  /-d '\{"message_id":"'"\$MESSAGE_ID"'"/.test(smoke),
+  'smoke.sh sends message_id in the POST /v1/agent/turns body',
+);
+assert.match(
+  gauntlet,
+  /MESSAGE_ID="\$\((?:uuidgen|python3)[^\n]*uuid/,
+  'gauntlet script mints a message id per turn',
+);
+assert.match(
+  gauntlet,
+  /-d "\{\s*\\"message_id\\": \\"\$MESSAGE_ID\\"/,
+  'gauntlet curl fallback sends message_id in the POST /v1/agent/turns body',
+);
+assert.ok(
+  gauntlet.includes('/v1/messages/$MESSAGE_ID'),
+  'gauntlet curl fallback reads the turn back by message id',
+);
+assert.ok(!gauntlet.includes('turn_id'), 'gauntlet no longer greps turn_id');
+
 // --- smoke.sh: execute with disposable commands and synthetic credentials ----
 
 const fixture = await mkdtemp(join(tmpdir(), 'ocean-smoke-auth-'));
@@ -281,6 +308,11 @@ try {
         assert.ok(!args.includes(''), name + ': no empty optional argument');
       }
     }
+    const turnCalls = calls.filter(args => args.includes('http://fixture.invalid/v1/agent/turns'));
+    assert.equal(turnCalls.length, 1, name + ': one turn POST');
+    const turnBody = JSON.parse(turnCalls[0][turnCalls[0].indexOf('-d') + 1]);
+    assert.equal(typeof turnBody.message_id, 'string', name + ': turn body has message_id');
+    assert.ok(turnBody.message_id.length > 0, name + ': message_id is not empty');
     for (const args of calls.filter(args => args.some(arg => arg.startsWith('http://fixture.invalid/v1/')))) {
       assert.ok(!args.includes('-u'), name + ': proxy credentials never sent to daemon');
     }

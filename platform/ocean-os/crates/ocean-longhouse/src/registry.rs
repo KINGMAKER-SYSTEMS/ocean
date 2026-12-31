@@ -25,7 +25,7 @@ use std::collections::HashMap;
 
 use ocean_agent_sdk::{
     AbortReason, AgentRole, ConveneTrigger, Federation, LonghouseEvent, LonghouseMember, Mark,
-    ProposalTally,
+    ProposalTally, TopicTokens,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -77,6 +77,9 @@ pub struct TopicSnapshot {
     /// Why the topic aborted, if it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort_reason: Option<AbortReason>,
+    /// Tokens the topic's model calls reported, known once it resolves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<TopicTokens>,
     /// Lifecycle state: convened / converged / aborted.
     pub state: TopicState,
 }
@@ -105,6 +108,7 @@ impl TopicSnapshot {
             firekeeper: None,
             decision: None,
             abort_reason: None,
+            tokens: None,
             state: TopicState::Convened,
         }
     }
@@ -196,16 +200,23 @@ impl LonghouseRegistry {
                 topic_id,
                 decision,
                 by,
+                tokens,
             } => {
                 if let Some(t) = self.topics.get_mut(topic_id) {
+                    t.tokens = *tokens;
                     t.decision = Some(*decision);
                     t.firekeeper = Some(*by);
                     t.leader = Some(*decision);
                     t.state = TopicState::Converged;
                 }
             }
-            LonghouseEvent::Aborted { topic_id, reason } => {
+            LonghouseEvent::Aborted {
+                topic_id,
+                reason,
+                tokens,
+            } => {
                 if let Some(t) = self.topics.get_mut(topic_id) {
+                    t.tokens = *tokens;
                     t.abort_reason = Some(*reason);
                     t.state = TopicState::Aborted;
                 }
@@ -348,10 +359,23 @@ mod tests {
             topic_id: topic,
             decision: proposal,
             by: a,
+            tokens: Some(TopicTokens {
+                input: 30,
+                output: 7,
+                calls: 2,
+            }),
         });
         reg.ingest(&LonghouseEvent::TopicClosed { topic_id: topic });
 
         let snap = reg.topic(&topic).expect("topic survives close");
+        assert_eq!(
+            snap.tokens,
+            Some(TopicTokens {
+                input: 30,
+                output: 7,
+                calls: 2
+            })
+        );
         assert_eq!(snap.state, TopicState::Converged);
         assert_eq!(snap.decision, Some(proposal));
         assert_eq!(snap.firekeeper, Some(a));
@@ -385,6 +409,7 @@ mod tests {
                 topic_id: t,
                 decision: uid(1),
                 by: uid(2),
+                tokens: None,
             });
         }
 
@@ -410,6 +435,7 @@ mod tests {
         reg.ingest(&LonghouseEvent::Aborted {
             topic_id: topic,
             reason: AbortReason::Split,
+            tokens: None,
         });
         reg.ingest(&LonghouseEvent::TopicClosed { topic_id: topic });
 

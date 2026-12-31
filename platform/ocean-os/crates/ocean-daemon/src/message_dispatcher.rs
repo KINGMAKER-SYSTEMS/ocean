@@ -145,8 +145,9 @@ async fn until(ms: Option<i64>) {
 
 impl Blocked {
     /// A turn slot and the session, if both are free and the session is not to go on
-    /// first with the turn that a restart cut off. The lease goes with the start, so
-    /// nothing starts twice. `for_person` can have a slot that programs leave to people.
+    /// first with the turn that a restart cut off, and nobody is taking a turn of it
+    /// back. The lease goes with the start, so nothing starts twice. `for_person` can
+    /// have a slot that programs leave to people.
     fn seat(
         &mut self,
         state: &AppState,
@@ -154,6 +155,10 @@ impl Blocked {
         for_person: bool,
     ) -> Option<(TurnPermit, SessionOperationLease)> {
         if state.session_messages.is_interrupted(session_id) {
+            return None;
+        }
+        // A person's undo goes before the next queued message.
+        if state.session_messages.is_undo_pending(session_id) {
             return None;
         }
         // Asked first. A slot that is given back wakes the dispatcher again at once, while

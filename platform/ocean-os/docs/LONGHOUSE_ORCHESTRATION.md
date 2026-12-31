@@ -178,7 +178,8 @@ endorse/inhibit rounds.
   non-timeout terminal reason. Explicit legacy `NetWeight` mode retains deterministic
   clear-leader and seeded tie resolution.
 
-There is no aggregate per-topic token accounting or token-cost ceiling. The shipped
+Per-topic token accounting is built (`tokens: {input, output, calls}` on the topic and
+its terminal event); there is no token-cost ceiling. The shipped
 controls bound round count, individual call duration/output, and the council control
 flow; they do not prove a hard wall-clock deadline or aggregate spend limit.
 
@@ -207,7 +208,7 @@ The following are target concepts, not current behavior:
   cross-boundary work;
 - conserved parent/child quorum credentials;
 - validator/process-veto and safety-unanimity gates;
-- aggregate per-topic token accounting;
+- per-topic token ceiling;
 - successor-session rebinding and template-level quarantine;
 - vote-synchrony detection;
 - learned reliability calibration and partial-correlation estimation across different
