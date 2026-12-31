@@ -325,6 +325,9 @@ pub struct ExecutionState {
     pub permission_waiting: bool,
     pub permission_reason: Option<String>,
     pub model_alias: Option<String>,
+    /// Target of the latest `ModelRerouted` event; shown as a reroute pill
+    /// while the execution runs (reducer contract §5.3).
+    pub model_rerouted_to: Option<String>,
     /// Stable client projection order. Initial snapshot rows receive response
     /// order; subsequent admissions receive the next slot and never repack it.
     pub floor_slot: usize,
@@ -516,6 +519,7 @@ mod tests {
             permission_waiting: false,
             permission_reason: None,
             model_alias: None,
+            model_rerouted_to: None,
             floor_slot: 0,
             started_at: String::new(),
             last_cursor: 0,

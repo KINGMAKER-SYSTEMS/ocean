@@ -1312,6 +1312,7 @@ mod tests {
             permission_waiting: false,
             permission_reason: None,
             model_alias: None,
+            model_rerouted_to: None,
             floor_slot: 0,
             started_at: String::new(),
             last_cursor: 1,

@@ -337,10 +337,12 @@ impl<'d> Reader<'d> {
             );
             Ok(())
         };
+        let (roles, role_thinking) = resolve_role_aliases(&self.map("roles"));
         DaemonConfig {
             hooks: HooksConfig::from(HookEvent::ALL.map(|event| (event, self.hooks(event)))),
             voice: self.voice(),
-            roles: resolve_role_aliases(&self.map("roles")),
+            roles,
+            role_thinking,
             provider_round_timeout_secs: self.map("provider_round_timeout_secs"),
             provider_retry: self.map("provider_retry"),
             offshore: self.table("offshore", OffshoreSection::validate),

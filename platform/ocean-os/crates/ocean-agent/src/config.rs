@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context, Result};
 use ocean_hooks::HooksConfig;
 use ocean_mcp::McpServerConfig;
+use ocean_providers::ThinkingLevel;
 use ocean_spawn::folder::{ask, NoAnswer};
 use serde::{Deserialize, Serialize};
 
@@ -49,9 +50,18 @@ pub struct DaemonConfig {
     /// chain resolves once at config load, through any number of roles; a cycle is
     /// detected with a visited set, and every role whose chain meets one is dropped
     /// from the table — it behaves like an unknown role — with one `warn` naming them.
+    /// A value may end in `:<level>` (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`
+    /// or `max`): the level is cut off, the alias resolves as above, and a turn or advisor
+    /// run through that role thinks at that level unless the turn sets one itself. When a
+    /// role names another role and both carry a level, the referring role's wins. Any
+    /// other suffix stays part of the alias, with one `warn`.
     /// Absent/empty `[roles]` →
     /// behavior is 100% unchanged and the advisor is off (zero cost).
     pub roles: HashMap<String, String>,
+    /// The thinking level a `[roles]` value carries as a `:<level>` suffix
+    /// (`slow = "anthropic/claude-opus-4:high"`), by role. The suffix is already
+    /// cut from [`Self::roles`]; a role without one has no entry here.
+    pub role_thinking: HashMap<String, ThinkingLevel>,
     /// Total provider round ceilings in seconds, keyed by provider or by
     /// "provider/model". Exact routes take precedence over provider defaults.
     pub provider_round_timeout_secs: HashMap<String, NonZeroU32>,
@@ -494,46 +504,8 @@ impl DaemonConfig {
     }
 }
 
-/// Resolve `[roles]` values that name another role through that role, once at
-/// config load: a value that is exactly the name of another key resolves to what
-/// that key resolves to, transitively; a value that names no role is unchanged. A
-/// cycle (`a = "b"` and `b = "a"`, or `a = "a"`) is detected with a visited set:
-/// every role whose chain meets one is dropped from the table — it then behaves
-/// like an unknown role — and one `warn` names them. The walk never hangs and
-/// never panics.
-pub(crate) fn resolve_role_aliases(roles: &HashMap<String, String>) -> HashMap<String, String> {
-    let mut resolved = HashMap::with_capacity(roles.len());
-    let mut dropped: Vec<&str> = Vec::new();
-    for role in roles.keys() {
-        match follow_role_chain(roles, role) {
-            Some(target) => {
-                resolved.insert(role.clone(), target);
-            }
-            None => dropped.push(role.as_str()),
-        }
-    }
-    if !dropped.is_empty() {
-        dropped.sort_unstable();
-        tracing::warn!(
-            roles = %dropped.join(", "),
-            "[roles] cycle: these roles resolve through each other in a loop and are left unresolved"
-        );
-    }
-    resolved
-}
-
-/// The alias `start` resolves to, or `None` when its chain meets a cycle.
-fn follow_role_chain(roles: &HashMap<String, String>, start: &str) -> Option<String> {
-    let mut visited = HashSet::from([start]);
-    let mut current = roles.get(start)?;
-    while let Some(next) = roles.get(current.as_str()) {
-        if !visited.insert(next.as_str()) {
-            return None;
-        }
-        current = next;
-    }
-    Some(current.clone())
-}
+mod role_suffix;
+pub(crate) use role_suffix::resolve_role_aliases;
 
 /// The `[mcp]` table, holding the `[[mcp.server]]` array.
 #[derive(Debug, Clone, Default)]
@@ -1096,6 +1068,16 @@ mod tests {
         assert_eq!(cfg.role_model("helper"), Some("deepseek/deepseek-v4-flash"));
         // A value that names no role is unchanged.
         assert_eq!(cfg.role_model("slow"), Some("anthropic/claude-opus-4"));
+    }
+
+    #[test]
+    fn a_thinking_suffix_on_a_role_sets_its_level() {
+        let cfg =
+            read("[roles]\nslow = \"anthropic/claude-opus-4:high\"\nadvisor = \"slow:low\"\n");
+        assert_eq!(cfg.role_model("slow"), Some("anthropic/claude-opus-4"));
+        assert_eq!(cfg.role_model("advisor"), Some("anthropic/claude-opus-4"));
+        assert_eq!(cfg.role_thinking["slow"], ThinkingLevel::High);
+        assert_eq!(cfg.role_thinking["advisor"], ThinkingLevel::Low);
     }
 
     #[test]
