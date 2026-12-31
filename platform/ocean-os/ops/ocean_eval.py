@@ -26,6 +26,7 @@ import time
 # `-I` leaves the script's own folder out.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import score
+import search_count
 import stand_in
 
 
@@ -294,39 +295,56 @@ def classify(outcome):
     return "check_failed"
 
 
-def summarize(results):
-    """Aggregate per-task results: dicts with id, passed, steps, seconds, failure_class."""
+def summarize(results, search_engine=None):
+    """Aggregate per-task results: dicts with id, passed, steps, seconds, failure_class.
+
+    grep_calls and shell_searches are optional per result (0 when absent); search_engine is the
+    engine the run used, if it chose one."""
     total = len(results)
     passed = sum(1 for result in results if result["passed"])
     counts = dict.fromkeys(FAILURE_CLASSES, 0)
     for result in results:
         counts[result["failure_class"]] += 1
+    grep_calls = sum(result.get("grep_calls", 0) for result in results)
+    shell_searches = sum(result.get("shell_searches", 0) for result in results)
     return {
         "success_rate": round(passed / total, 4) if total else 0.0,
         "avg_steps": round(sum(result["steps"] for result in results) / total, 2) if total else 0.0,
         "total": total,
         "passed": passed,
         "failure_counts": counts,
+        "search_engine": search_engine,
+        "grep_calls": grep_calls,
+        "shell_searches": shell_searches,
+        "avg_grep_calls": round(grep_calls / total, 2) if total else 0.0,
+        "avg_shell_searches": round(shell_searches / total, 2) if total else 0.0,
     }
 
 
 def render_table(summary, results):
     """Plain-text table: one row per task, then the summary and one count per class."""
-    rows = [("id", "result", "steps", "seconds", "class")]
+    rows = [("id", "result", "steps", "grep_calls", "shell_searches", "seconds", "class")]
     for result in results:
         rows.append((
             str(result["id"]),
             "pass" if result["passed"] else "fail",
             str(result["steps"]),
+            str(result.get("grep_calls", 0)),
+            str(result.get("shell_searches", 0)),
             f"{result['seconds']:.1f}",
             result["failure_class"],
         ))
-    widths = [max(len(row[i]) for row in rows) for i in range(5)]
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows]
     lines.append(
         f"passed {summary['passed']}/{summary['total']}"
         f"  success_rate {summary['success_rate'] * 100:.1f}%"
         f"  avg_steps {summary['avg_steps']:.2f}"
+    )
+    lines.append(
+        f"search_engine {summary.get('search_engine') or 'default'}"
+        f"  grep_calls {summary['grep_calls']} (avg {summary['avg_grep_calls']:.2f})"
+        f"  shell_searches {summary['shell_searches']} (avg {summary['avg_shell_searches']:.2f})"
     )
     lines.extend(f"{name}: {summary['failure_counts'][name]}" for name in FAILURE_CLASSES)
     return "\n".join(lines) + "\n"
@@ -449,7 +467,7 @@ def run_task(task, agent, environment=None, seconds=60, workdir=None):
     outcome = {
         "id": task["id"], "check_passed": False, "steps": 0, "step_budget": task["step_budget"],
         "timed_out": False, "model_error": None, "repeated_action_count": 0,
-        "last_tool_error": None, "seconds": 0.0,
+        "last_tool_error": None, "seconds": 0.0, "grep_calls": 0, "shell_searches": 0,
     }
     started = time.monotonic()
     with contextlib.ExitStack() as stack:
@@ -1151,12 +1169,14 @@ def result_row(outcome):
     return {
         "id": outcome["id"], "passed": failure == "none", "steps": outcome["steps"],
         "seconds": outcome["seconds"], "failure_class": failure,
+        "grep_calls": outcome.get("grep_calls", 0), "shell_searches": outcome.get("shell_searches", 0),
     }
 
 
 def parse_trace(path):
-    """Reduce one daemon turn trace to step count, repeat count, last tool error and tool outputs."""
+    """Reduce one daemon turn trace to step count, repeat count, searches, last tool error and tool outputs."""
     started, finished = {}, []
+    searches = {"grep_calls": 0, "shell_searches": 0}
     calls, repeats, run, previous = 0, 0, 0, None
     for line in Path(path).read_text().splitlines():
         event = json.loads(line)
@@ -1164,6 +1184,7 @@ def parse_trace(path):
             call = event["call"]
             started[call["id"]] = call
             calls += 1
+            search_count.count_call(call.get("name"), call.get("args_json"), searches)
             key = (call["name"], json.dumps(call.get("args_json"), sort_keys=True))
             run = run + 1 if key == previous else 1
             previous = key
@@ -1172,7 +1193,7 @@ def parse_trace(path):
             finished.append((started.get(event["call_id"], {}).get("name"), event["result"]))
     failures = [result.get("output") for _name, result in finished if not result.get("ok")]
     return {
-        "steps": calls, "repeated_action_count": repeats,
+        "steps": calls, "repeated_action_count": repeats, **searches,
         "last_tool_error": str(failures[-1])[:200] if failures else None,
         "finished": finished,
     }
@@ -1267,6 +1288,7 @@ def run_daemon_task(config, task, folder, lock):
         **clean_env(home), **daemon_env(home, member, port), "OCEAN_YOLO": "0",
         "OCEAN_MODEL": config["model"], "OCEAN_OPENAI_BASE_URL": config["endpoint"],
         "OCEAN_OPENAI_API_KEY": "local-model",
+        **({"OCEAN_SEARCH_ENGINE": config["search_engine"]} if config.get("search_engine") else {}),
     }
     page_state = None
     try:
@@ -1278,7 +1300,9 @@ def run_daemon_task(config, task, folder, lock):
                 })
                 session = created["session_id"]
                 finished, trace = daemon_turn(port, member, config, session, workdir, prompt, folder / "turn")
-                outcome.update({key: trace[key] for key in ("steps", "repeated_action_count", "last_tool_error")})
+                outcome.update({key: trace[key] for key in (
+                    "steps", "repeated_action_count", "last_tool_error", "grep_calls", "shell_searches",
+                )})
                 if finished.get("status") != "completed":
                     outcome["model_error"] = "turn_" + str(finished.get("status"))
                 if task["check"]["type"].startswith("page_"):
@@ -1329,7 +1353,7 @@ def computer_use(args):
             model = args.model if args.model.startswith("openai-compatible/") else "openai-compatible/" + args.model
             config = {
                 "daemon": str(binary), "model": model, "endpoint": args.endpoint,
-                "timeout": args.timeout, "root": root,
+                "timeout": args.timeout, "root": root, "search_engine": args.search_engine,
             }
         for task in tasks:
             if args.agent == "stub":
@@ -1340,7 +1364,7 @@ def computer_use(args):
             results.append(result_row(outcome))
             if out is not None:
                 save_json(out / "tasks" / f"{task['id']}.json", {**results[-1], "outcome": outcome})
-    summary = summarize(results)
+    summary = summarize(results, args.search_engine if args.agent == "daemon" else None)
     table = render_table(summary, results)
     sys.stdout.write(table)
     if out is not None:
@@ -1411,6 +1435,8 @@ def main(argv):
     cu.add_argument("--agent", choices=("stub", "daemon"), default="stub")
     cu.add_argument("--daemon", type=Path)
     cu.add_argument("--endpoint", default=DEFAULT_LOCAL_ENDPOINT)
+    cu.add_argument("--search-engine", choices=SEARCH_ENGINES,
+                    help="what searches for grep with --agent daemon; without it, the daemon's own choice")
     cu.add_argument("--model")
     cu.add_argument("--timeout", type=timeout_value, default=120, metavar="SECONDS")
     cu.add_argument("--only", nargs="+", metavar="ID")

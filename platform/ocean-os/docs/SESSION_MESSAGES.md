@@ -653,7 +653,7 @@ guesses.
 | A helper hangs | Its time runs out, and its sender is told | `built` |
 | A task ends without a turn, or its deadline stops its turn | The session that sent it is told | `built` |
 | The same for a message that no session sent | It stands among what needs a person in `GET /v1/running` | `planned` |
-| A person wants to undo a turn while messages are queued for its session | The undo goes before the next queued message | `planned` |
+| A person wants to undo a turn while messages are queued for its session | The undo goes before the next queued message | `built` |
 | Ocean stops while a question is open or after its answer | Both are in the table. The next daemon wakes whoever has not read them yet | `built` |
 | Nobody answers a question | It is closed after its time, and the task goes on without | `built` |
 | A session sends new helpers at every wake | The chain stops at its limit, or the chat rests after its 20 wakes | `built` |
@@ -722,7 +722,8 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 
 | Part | What it does today | What becomes of it |
 | --- | --- | --- |
-| The check scripts of Surface, ACP, `ocean-heartbeat`, iMessage, Grok Bot | Send no id | Can send one, in no fixed order |
+| The check scripts of Surface, `ocean-heartbeat`, iMessage, Grok Bot | Send no id | Can send one, in no fixed order |
+| The ACP bridge (`ocean-acp`, [`daemon.rs`](../crates/ocean-acp/src/daemon.rs)) | Sends a `message_id` with each prompt, the same one again when a lost answer has it submit the prompt once more, and the daemon answers with the first turn | Done |
 | `ocean_eval.py` (`daemon_turn`) | Sends a fresh `message_id` with each turn and repeats it when the same turn folder is posted again | Done |
 | Mentions from a shared room ([`persistent_rooms.rs`](../crates/ocean-daemon/src/persistent_rooms.rs)) | Wait in memory, so a restart or a refusal loses them | Saved together with the message that brought them |
 | Scheduled room wakes ([`room_agent_schedule.rs`](../crates/ocean-daemon/src/room_agent_schedule.rs)) | Start before the next time is saved, so a crash can repeat one | Stay as they are |
