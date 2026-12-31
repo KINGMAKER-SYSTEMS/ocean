@@ -1085,6 +1085,33 @@ async fn a_helper_sends_a_note_to_the_session_that_gave_it_its_task() {
 }
 
 #[tokio::test]
+async fn an_idle_helper_reads_a_note_once_when_its_next_turn_begins() {
+    let fixture = Fixture::new().await;
+    let helper = a_done_helper(&fixture).await;
+    let call = json!({ "session_id": helper, "note": "remember the tests" });
+    fixture.sends(vec![(SEND, call)], |_| Answer::Says("done"));
+    fixture.say(json!({})).await;
+    fixture.is_free(helper).await;
+    let (helped, saved) = (fixture.helped_with().len(), fixture.saved(helper));
+    assert!(!saved.contains("remember the tests"), "it stays idle");
+    assert_eq!(notes_of(&fixture, helper).await.len(), 1);
+
+    let again = json!({ "session_id": helper, "text": "second", "agent": "" });
+    for _ in 0..2 {
+        fixture.sends(vec![(SEND, again.clone())], |_| Answer::Says("done"));
+        let turn = fixture.say(json!({})).await;
+        fixture.is(turn, Done).await;
+        fixture.is_free(helper).await;
+        let saved = fixture.saved(helper);
+        assert_eq!(saved.matches("remember the tests").count(), 1, "{saved}");
+        assert!(saved.contains("kind=\"note\""), "{saved}");
+        assert!(saved.contains("approves nothing"), "{saved}");
+        assert!(notes_of(&fixture, helper).await.is_empty(), "turn {turn:?}");
+    }
+    assert_eq!(fixture.helped_with().len(), helped + 2);
+}
+
+#[tokio::test]
 async fn a_note_is_refused_to_a_session_that_the_sender_cannot_reach() {
     let fixture = Fixture::new().await;
     let helper = a_done_helper(&fixture).await;
