@@ -3,7 +3,8 @@
 //!
 //! It joins what the daemon already knows: the request registry and the open
 //! permissions, what was heard of each turn (`AgentRuntime::turn_signs`, which
-//! says what silent means), the session index and the resting logins. Nothing is
+//! says what silent means), the session index, the resting logins and the
+//! messages that no session sent and that failed. Nothing is
 //! kept but the ids of the entries that a person has seen.
 //!
 //! An entry's `text` never has the details of a call. They are in the answers of
@@ -112,6 +113,9 @@ struct NeedsYou {
     /// The tool that waits for a permission.
     #[serde(skip_serializing_if = "Option::is_none")]
     tool: Option<String>,
+    /// The message that no session sent and that failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<RequestId>,
     /// The key of the room whose agent asks for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     room: Option<String>,
@@ -264,10 +268,16 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
     let mut requests = requests_snapshot(&state.requests).await;
     requests.retain(|request| !request.state.is_terminal());
     let permissions = pending_permissions_snapshot(&state.permissions).await;
-    let tasks = state
-        .session_messages
-        .with_store(|store| Ok((store.open_tasks()?, store.running_jobs()?)));
-    let (tasks, mut waits) = tasks.await.map_err(|error| {
+    let now_ms = Utc::now().timestamp_millis();
+    let oldest_ms = now_ms - FORGET_AFTER.as_millis() as i64;
+    let tasks = state.session_messages.with_store(move |store| {
+        Ok((
+            store.open_tasks()?,
+            store.running_jobs()?,
+            store.unsent_failed(oldest_ms, UNSENT_SHOWN)?,
+        ))
+    });
+    let (tasks, mut waits, unsent) = tasks.await.map_err(|error| {
         tracing::warn!(%error, "helpers and jobs could not be read for the list of running turns");
         unavailable()
     })?;
@@ -307,10 +317,14 @@ async fn overview(state: &AppState) -> Result<Overview, ApiError> {
         sessions,
         logins,
         waiting,
-        now_ms: Utc::now().timestamp_millis(),
+        unsent,
+        now_ms,
     };
     Ok(facts.joined(&state.runtime))
 }
+
+/// The most failed messages that no session sent which one answer names.
+const UNSENT_SHOWN: u32 = 200;
 
 /// What the daemon knows at one moment.
 struct Facts {
@@ -324,6 +338,8 @@ struct Facts {
     sessions: SessionOverview,
     logins: Vec<SpentLogin>,
     waiting: Vec<WaitingChat>,
+    /// The messages that no session sent and that failed within the forget window.
+    unsent: Vec<SessionMessage>,
     now_ms: i64,
 }
 
@@ -387,6 +403,8 @@ impl Facts {
                 })
                 .map(failure),
         );
+        // Their session is told of those it sent; these have nobody but a person.
+        needs_you.extend(self.unsent.into_iter().map(unsent_failure));
         for entry in &mut needs_you {
             if entry.turn.is_some_and(|turn| wakes.contains(&turn)) {
                 entry.text.insert_str(0, WOKEN);
@@ -446,6 +464,7 @@ impl Turn {
             chat: self.chat,
             turn: Some(self.id),
             tool: None,
+            message: None,
             room: None,
             title: self.title,
             folder: self.folder,
@@ -453,6 +472,38 @@ impl Turn {
             text,
             until_ms: None,
         }
+    }
+}
+
+/// A message that no session sent and that failed. No session is told of it, so
+/// it stands here with its id; a session's own messages are told to it instead.
+fn unsent_failure(message: SessionMessage) -> NeedsYou {
+    let SessionMessage {
+        id,
+        turn_id,
+        from_label,
+        state: _,
+        reason,
+        started_ms,
+        finished_ms,
+        ..
+    } = message;
+    let why = reason.as_deref().map(helpers::why).unwrap_or("it failed");
+    let since_ms = finished_ms.unwrap_or_default();
+    NeedsYou {
+        id: format!("{}::{id}:{since_ms}", Kind::Failed.name()),
+        kind: Kind::Failed,
+        chat: None,
+        // Only a turn that started is an execution.
+        turn: started_ms.map(|_| turn_id),
+        tool: None,
+        message: Some(id),
+        room: None,
+        title: from_label,
+        folder: None,
+        since_ms,
+        text: format!("A message that no session sent failed: {why}."),
+        until_ms: None,
     }
 }
 
@@ -510,6 +561,7 @@ fn empty_plan(login: SpentLogin) -> NeedsYou {
         chat: None,
         turn: None,
         tool: None,
+        message: None,
         room: None,
         title: provider,
         folder: None,

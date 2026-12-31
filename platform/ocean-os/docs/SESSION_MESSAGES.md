@@ -652,7 +652,7 @@ guesses.
 | A queued message cannot start because the table cannot be written | It stays queued, and Ocean tries again after 1 to 60 seconds | `built` |
 | A helper hangs | Its time runs out, and its sender is told | `built` |
 | A task ends without a turn, or its deadline stops its turn | The session that sent it is told | `built` |
-| The same for a message that no session sent | It stands among what needs a person in `GET /v1/running` | `planned` |
+| The same for a message that no session sent | It stands among what needs a person in `GET /v1/running`, as `failed` with its message id, for seven days and until a person has seen it | `built` |
 | A person wants to undo a turn while messages are queued for its session | The undo goes before the next queued message | `built` |
 | Ocean stops while a question is open or after its answer | Both are in the table. The next daemon wakes whoever has not read them yet | `built` |
 | Nobody answers a question | It is closed after its time, and the task goes on without | `built` |
