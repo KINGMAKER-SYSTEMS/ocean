@@ -18,6 +18,8 @@ pub enum ConnectionState {
     Live,
     Resyncing,
     Offline,
+    /// The daemon has no Observatory; no further requests are made.
+    Unsupported,
     /// The live stream is paused while the rail shows a past cursor.
     Replay,
 }
@@ -29,6 +31,7 @@ impl ConnectionState {
             Self::Live => "live",
             Self::Resyncing => "resyncing",
             Self::Offline => "offline",
+            Self::Unsupported => "unavailable",
             Self::Replay => "replay",
         }
     }
@@ -68,7 +71,12 @@ impl ObservatoryClient {
                 self.connection.set(ConnectionState::Connecting);
                 let base = base_url.get_untracked();
                 if let Err(error) = self.fetch_snapshot(&base).await {
+                    let unsupported = error.is_unsupported();
                     self.fail(error);
+                    if unsupported {
+                        // Retrying cannot add routes; a Refresh starts over.
+                        break;
+                    }
                     gloo_timers::future::TimeoutFuture::new(2_000).await;
                     continue;
                 }
@@ -284,7 +292,9 @@ impl ObservatoryClient {
         self.state.update(|state| {
             disconnected = apply_fetch_error(state, &error);
         });
-        self.connection.set(if disconnected {
+        self.connection.set(if error.is_unsupported() {
+            ConnectionState::Unsupported
+        } else if disconnected {
             ConnectionState::Offline
         } else {
             ConnectionState::Replay
