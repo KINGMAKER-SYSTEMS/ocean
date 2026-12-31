@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use futures::{Stream, StreamExt};
 use ocean_agent_sdk::{
     AgentSessionCreateRequest, AgentSessionCreateResponse, AgentSessionsResponse, AgentTurnEvent,
-    AgentTurnRequest, AgentTurnResponse, ThinkingLevel,
+    AgentTurnId, AgentTurnRequest, AgentTurnResponse, ThinkingLevel,
 };
 use ocean_core::{EventEnvelope, PermissionDecision, PermissionDecisionRequest};
 use reqwest::StatusCode;
@@ -285,6 +285,12 @@ impl DaemonClient {
     /// Submit a turn. The daemon creates a session lazily when `session_id`
     /// is `None`; in that case the real id arrives via the SSE
     /// `session_created` / `turn_started` events and in the response body.
+    ///
+    /// `message_id` is the id of this prompt, and of its first turn. The
+    /// daemon saves it and answers a repeat of the same request with that
+    /// first turn instead of starting a second one, so the caller sends the
+    /// same id again when a transport error loses the answer.
+    #[allow(clippy::too_many_arguments)]
     pub async fn submit_turn(
         &self,
         prompt: String,
@@ -292,6 +298,7 @@ impl DaemonClient {
         session_id: Option<String>,
         model_id: Option<String>,
         thinking_level: Option<ThinkingLevel>,
+        message_id: AgentTurnId,
         // OCEAN-185 (P0): per-turn permission secret minted by the bridge. The
         // daemon binds the gate to it and never broadcasts it; the bridge replays
         // it on each decision POST so the decision is bound to this submitter.
@@ -327,6 +334,9 @@ impl DaemonClient {
             client_context: None,
             max_turns: None,
             advisor: None,
+            // The id of this prompt (#2791). A repeat sends the same one and
+            // gets the first turn back.
+            message_id: Some(message_id),
             ..Default::default()
         };
 
@@ -640,6 +650,50 @@ mod tests {
     };
     use serde_json::{json, Value};
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn submit_turn_sends_message_id_and_a_retry_sends_the_same_one() {
+        let mut daemon = FakeDaemon::start(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "turn_id": "11111111-1111-4111-8111-111111111111",
+                "session_id": "22222222-2222-4222-8222-222222222222",
+                "status": "completed",
+                "event_id_prefix": "fixture"
+            }),
+        )
+        .await;
+        let message_id = AgentTurnId::new_v4();
+        let prompt = || {
+            (
+                "fixture prompt".to_string(),
+                "/workspace/editor".to_string(),
+            )
+        };
+        let (first_prompt, cwd) = prompt();
+        daemon
+            .client
+            .submit_turn(first_prompt, cwd, None, None, None, message_id, None)
+            .await
+            .unwrap();
+        let (_, first) = daemon.request(Method::POST, "/v1/agent/turns");
+        let first: Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(first["message_id"], message_id.to_string());
+
+        // The answer was lost on the way back (#2791): the same prompt goes
+        // again under the same id, so the daemon answers with the first turn.
+        let (again_prompt, cwd) = prompt();
+        daemon
+            .client
+            .submit_turn(again_prompt, cwd, None, None, None, message_id, None)
+            .await
+            .unwrap();
+        let (_, again) = daemon.request(Method::POST, "/v1/agent/turns");
+        let again: Value = serde_json::from_slice(&again).unwrap();
+        assert_eq!(again, first, "a retried prompt is the same request");
+        assert_eq!(again["message_id"], message_id.to_string());
+    }
 
     #[test]
     fn display_name_prefers_label_and_falls_back_to_id() {
