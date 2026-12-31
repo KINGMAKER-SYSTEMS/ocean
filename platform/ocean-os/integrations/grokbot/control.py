@@ -52,6 +52,7 @@ GITHUB_CACHE_NAME = 'github-repos.json'
 ACTIVE = {'dispatching', 'unresolved', 'queued', 'running', 'waiting_for_permission', 'cancelling'}
 STATE_MAP = {'completed': 'completed', 'errored': 'failed', 'cancelled': 'cancelled',
              'queued': 'queued', 'running': 'running', 'waiting_for_permission': 'waiting_for_permission', 'cancelling': 'cancelling'}
+MESSAGE_ID_NAMESPACE = uuid.UUID('9c4f2b17-6d3a-5e80-9b21-7f4a8d0c6e35')
 
 
 class Refused(Exception):
@@ -880,6 +881,12 @@ class Controller:
 
     def _post(self, job):
         # The daemon answers a repeated message_id with the first turn and starts nothing new.
+        try:
+            job['message_id'] = identifier(job['message_id'])
+        except Refused:
+            # A stored id that is not a UUID was never accepted by the daemon; persist a fresh valid one before posting.
+            job['message_id'] = str(uuid.uuid4())
+            self.store.update(job['id'], message_id=job['message_id'])
         response = self.daemon.request('POST','/v1/agent/turns',self._payload(job))
         if response.get('ok') is not True:
             raise Refused('dispatch not acknowledged')
@@ -940,7 +947,7 @@ class Controller:
                    'session_id':current['session_id'] if current else None,'request_id':None,'token':secrets.token_urlsafe(48),
                    'status':'dispatching','started':now,'deadline':now+timeout,'output':None,'last_error':None,'prompt_hash':hashlib.sha256(instruction.encode()).hexdigest(),
                    # Stable per dispatch: a follow-up re-dispatches the same job under its own operation key.
-                   'message_id':'grokbot-'+hashlib.sha256((job_id+':'+key).encode()).hexdigest()[:32],'prompt':instruction}
+                   'message_id':str(uuid.uuid5(MESSAGE_ID_NAMESPACE,job_id+':'+key)),'prompt':instruction}
             self.store.reserve(key,digest,job,not followup)
             try:
                 self._post(job)

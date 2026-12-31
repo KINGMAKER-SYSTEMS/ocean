@@ -33,6 +33,9 @@ class FakeDaemon:
         if path=='/v1/agent/turns':
             if self.fail_start: raise Refused('simulated unknown ACK')
             mid = body.get('message_id')
+            if mid is not None:
+                try: uuid.UUID(mid)
+                except (ValueError, TypeError): raise Refused('daemon request failed; outcome may be unknown') from None
             if mid in self.accepted:
                 return self.accepted[mid]
             sid = body.get('session_id') or str(uuid.uuid4())
@@ -144,12 +147,34 @@ class ControlTests(unittest.TestCase):
     def test_message_id_is_stable_per_dispatch_and_differs_between_followups(self):
         a=self.start()
         mid=self.store.job(a['task_id'])['message_id']
+        self.assertEqual(str(uuid.UUID(mid)),mid)
         sent=[b for m,p,b in self.daemon.calls if p=='/v1/agent/turns'][0]['message_id']
         self.assertEqual(sent,mid)
         self.daemon.requests[0]['state']='completed'
         self.c.refresh(a['task_id'])
         self.c.submit({'task_id':a['task_id'],'instruction':'again','operation_key':'f1'},followup=True)
         self.assertNotEqual(self.store.job(a['task_id'])['message_id'],mid)
+
+    def test_stored_non_uuid_message_id_is_replaced_before_redispatch(self):
+        jid=str(uuid.uuid4())
+        legacy='grokbot-'+'a'*32
+        job={'id':jid,'workspace':'posting','model':'claude','session_id':None,'request_id':None,
+             'token':'t','status':'dispatching','started':time.time(),'deadline':time.time()+600,
+             'output':None,'last_error':None,'prompt_hash':'h','message_id':legacy,'prompt':'legacy dispatch'}
+        self.store.reserve('legacy-key','digest',job,True)
+        self.daemon.lose_ack=True
+        self.c.refresh(jid)
+        mid=self.store.job(jid)['message_id']
+        self.assertNotEqual(mid,legacy)
+        self.assertEqual(str(uuid.UUID(mid)),mid)
+        refreshed=self.c.refresh(jid)
+        posts=[b for m,p,b in self.daemon.calls if p=='/v1/agent/turns']
+        self.assertEqual([b['message_id'] for b in posts],[mid,mid])
+        self.assertEqual(refreshed['status'],'running')
+
+    def test_daemon_refuses_a_message_id_that_is_not_a_uuid(self):
+        with self.assertRaises(Refused):
+            self.daemon.request('POST','/v1/agent/turns',{'prompt':'x','cwd':str(self.home),'message_id':'grokbot-'+'a'*32})
 
     def test_existing_database_gains_message_id_columns(self):
         import sqlite3
