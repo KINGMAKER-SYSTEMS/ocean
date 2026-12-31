@@ -1558,14 +1558,9 @@ impl AgentRuntime {
         local_only: bool,
         asker: Asker,
     ) -> anyhow::Result<(T, String)> {
-        let state = &self.state_for_one_call(model_spec, local_only).await?;
-        let options = self.request_options(state, local_only, asker);
-        let ask = |ctx, options| async move {
-            read_reply(self.stream_once(state, &ctx, &options).await?).await
-        };
-        let answer =
-            shaped_answer::shaped_answer(shape, system_prompt, user_text, options, ask).await?;
-        Ok((answer.0, state.model.id.clone()))
+        let call = (local_only, None);
+        self.complete_shaped_at(model_spec, system_prompt, user_text, shape, call, asker)
+            .await
     }
 
     async fn state_for_one_call(
