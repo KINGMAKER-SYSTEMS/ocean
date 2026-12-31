@@ -124,7 +124,7 @@ has the full contract of what is `built`.
 | --- | --- | --- |
 | `POST /v1/agent/turns` | With a `message_id` it saves the message and starts its turn. The same request again starts nothing | `built` |
 | `GET /v1/messages/{id}` | Tells the state, the result and pending permissions. It can wait until something changes | `built` |
-| `GET /v1/messages` | Lists the newest messages, of one session or in one state if asked. Jobs have a list of their own | `built` |
+| `GET /v1/messages` | Lists the newest messages, of one session, in one state, or with `origin` of one whole chain: the first message and all beneath it, in the same row shape and under the same limit. Jobs have a list of their own | `built` |
 | `POST /v1/requests/{id}/cancel` | Stops a turn, by its id or that of its message, and with it everything that its session has running or waiting, except for jobs. While no turn of a message runs, it ends the wait for a provider, and what the message has sent goes on. The same call again changes nothing. Any other message without a turn it stops like the next call | `built` |
 | `POST /v1/requests/{id}/start` | Lets a message go on now that waits for a provider, with another model if `model_id` names one | `built` |
 | `POST /v1/messages/{id}/cancel` | Stops a message and everything beneath it. It answers with the message, and changes nothing when that has ended | `built` |
@@ -140,8 +140,6 @@ slow down. The Surface proxy does not forward `/v1/messages`, and it is closed t
 `GET /v1/messages/{id}` has the open question in `question`, and a new one changes its
 `rev`. `GET /v1/running` lists all open tasks of helpers in `helpers`, for the terminal
 and the web app, which show one line for each below the chat that sent it.
-
-Also `planned`: `GET /v1/messages?origin=<id>` for one whole chain.
 
 ## Tools for agents
 

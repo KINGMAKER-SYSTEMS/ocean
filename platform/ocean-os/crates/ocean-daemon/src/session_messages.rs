@@ -1867,9 +1867,12 @@ pub(crate) struct ListQuery {
     session: Option<SessionId>,
     state: Option<String>,
     limit: Option<u32>,
+    /// The first message of one chain, which is listed with all beneath it.
+    origin: Option<String>,
 }
 
 /// `GET /v1/messages`: the newest rows as they are saved, without results.
+/// `origin` narrows the list to one whole chain; an unknown one lists nothing.
 pub(crate) async fn list(
     State(state): State<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
@@ -1881,9 +1884,20 @@ pub(crate) async fn list(
                      cancelled or interrupted";
         read_error(StatusCode::BAD_REQUEST, error)
     })?;
+    let origin = query
+        .origin
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| {
+            read_error(
+                StatusCode::BAD_REQUEST,
+                "invalid origin filter: expected a message id",
+            )
+        })?;
     let limit = query.limit.unwrap_or(LONGEST_LIST).min(LONGEST_LIST);
     let messages = state.session_messages;
-    let rows = messages.with_store(move |store| store.list(query.session, filter, limit));
+    let rows = messages.with_store(move |store| store.list(query.session, filter, limit, origin));
     let rows = rows.await.map_err(|error| lookup_failed(&error))?;
     let rows: Vec<_> = rows.iter().map(listed).collect();
     Ok(Json(json!({ "ok": true, "messages": rows })))
@@ -3210,6 +3224,7 @@ mod tests {
             "/v1/messages?state=lost".into(),
             "/v1/messages?session=lost".into(),
             "/v1/messages?limit=-1".into(),
+            "/v1/messages?origin=lost".into(),
         ] {
             let (status, body) = fixture.get(&path).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
@@ -3273,6 +3288,72 @@ mod tests {
         );
         for query in ["", "?limit=1000"] {
             assert_eq!(list(query).await.len(), 200, "{query}");
+        }
+    }
+
+    /// `origin` lists one whole chain, the first message with all beneath it,
+    /// and nothing of another chain.
+    #[tokio::test]
+    async fn the_list_of_one_origin_holds_that_chain_only() {
+        let fixture = Fixture::new().await;
+        let ids = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
+        let mut turns = Vec::new();
+        for (at, id) in ids.into_iter().enumerate() {
+            turns.push(fixture.begin(id).await);
+            if at == 2 {
+                turns[0].finish(&ended(true, "completed", "")).await;
+            }
+        }
+        let [first, child, other, stray] = ids.map(|id| id.to_string());
+        // Two chains: `child` beneath `first`, and `stray` beneath `other`.
+        fixture.sql(&format!(
+            "UPDATE session_messages SET parent_id = '{first}', origin = '{first}', depth = 1 \
+             WHERE id IN ('{first}', '{child}');"
+        ));
+        fixture.sql(&format!(
+            "UPDATE session_messages SET parent_id = '{other}', origin = '{other}', depth = 1 \
+             WHERE id IN ('{other}', '{stray}');"
+        ));
+        let list = async |query: &str| -> (StatusCode, Vec<Value>) {
+            let (status, body) = fixture.get(&format!("/v1/messages{query}")).await;
+            (
+                status,
+                body["messages"].as_array().cloned().unwrap_or_default(),
+            )
+        };
+        let chain = format!("?origin={first}");
+        let (status, rows) = list(&chain).await;
+        assert_eq!(status, StatusCode::OK, "{rows:?}");
+        let rows: Vec<_> = rows.iter().map(|row| row["id"].clone()).collect();
+        assert_eq!(
+            rows,
+            [json!(child), json!(first)],
+            "newest first, and no stray"
+        );
+        let (_, rows) = list(&format!("{chain}&state=running")).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0]["id"],
+            json!(child),
+            "the state filter combines with origin"
+        );
+        let (_, rows) = list(&format!("?origin={first}&limit=1")).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["id"], json!(child), "the limit holds for a chain");
+        let (status, rows) = list(&format!("?origin={}", Uuid::new_v4())).await;
+        assert_eq!(
+            (status, rows.len()),
+            (StatusCode::OK, 0),
+            "an unknown origin is empty"
+        );
+        for query in ["?origin=not-an-id", "?origin=%20"] {
+            let (status, _) = list(query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query} is refused");
         }
     }
 
