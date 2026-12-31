@@ -124,7 +124,7 @@ has the full contract of what is `built`.
 | --- | --- | --- |
 | `POST /v1/agent/turns` | With a `message_id` it saves the message and starts its turn. The same request again starts nothing | `built` |
 | `GET /v1/messages/{id}` | Tells the state, the result and pending permissions. It can wait until something changes | `built` |
-| `GET /v1/messages` | Lists the newest messages, of one session or in one state if asked. Jobs have a list of their own | `built` |
+| `GET /v1/messages` | Lists the newest messages, of one session, in one state, or with `origin` of one whole chain: the first message and all beneath it, in the same row shape and under the same limit. Jobs have a list of their own | `built` |
 | `POST /v1/requests/{id}/cancel` | Stops a turn, by its id or that of its message, and with it everything that its session has running or waiting, except for jobs. While no turn of a message runs, it ends the wait for a provider, and what the message has sent goes on. The same call again changes nothing. Any other message without a turn it stops like the next call | `built` |
 | `POST /v1/requests/{id}/start` | Lets a message go on now that waits for a provider, with another model if `model_id` names one | `built` |
 | `POST /v1/messages/{id}/cancel` | Stops a message and everything beneath it. It answers with the message, and changes nothing when that has ended | `built` |
@@ -140,8 +140,6 @@ slow down. The Surface proxy does not forward `/v1/messages`, and it is closed t
 `GET /v1/messages/{id}` has the open question in `question`, and a new one changes its
 `rev`. `GET /v1/running` lists all open tasks of helpers in `helpers`, for the terminal
 and the web app, which show one line for each below the chat that sent it.
-
-Also `planned`: `GET /v1/messages?origin=<id>` for one whole chain.
 
 ## Tools for agents
 
@@ -654,8 +652,8 @@ guesses.
 | A queued message cannot start because the table cannot be written | It stays queued, and Ocean tries again after 1 to 60 seconds | `built` |
 | A helper hangs | Its time runs out, and its sender is told | `built` |
 | A task ends without a turn, or its deadline stops its turn | The session that sent it is told | `built` |
-| The same for a message that no session sent | It stands among what needs a person in `GET /v1/running` | `planned` |
-| A person wants to undo a turn while messages are queued for its session | The undo goes before the next queued message | `planned` |
+| The same for a message that no session sent | It stands among what needs a person in `GET /v1/running`, as `failed` with its message id, for seven days and until a person has seen it | `built` |
+| A person wants to undo a turn while messages are queued for its session | The undo goes before the next queued message | `built` |
 | Ocean stops while a question is open or after its answer | Both are in the table. The next daemon wakes whoever has not read them yet | `built` |
 | Nobody answers a question | It is closed after its time, and the task goes on without | `built` |
 | A session sends new helpers at every wake | The chain stops at its limit, or the chat rests after its 20 wakes | `built` |
@@ -724,7 +722,8 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 
 | Part | What it does today | What becomes of it |
 | --- | --- | --- |
-| The check scripts of Surface, ACP, `ocean-heartbeat`, iMessage, Grok Bot | Send no id | Can send one, in no fixed order |
+| The check scripts of Surface, `ocean-heartbeat`, iMessage, Grok Bot | Send no id | Can send one, in no fixed order |
+| The ACP bridge (`ocean-acp`, [`daemon.rs`](../crates/ocean-acp/src/daemon.rs)) | Sends a `message_id` with each prompt, the same one again when a lost answer has it submit the prompt once more, and the daemon answers with the first turn | Done |
 | `ocean_eval.py` (`daemon_turn`) | Sends a fresh `message_id` with each turn and repeats it when the same turn folder is posted again | Done |
 | Mentions from a shared room ([`persistent_rooms.rs`](../crates/ocean-daemon/src/persistent_rooms.rs)) | Wait in memory, so a restart or a refusal loses them | Saved together with the message that brought them |
 | Scheduled room wakes ([`room_agent_schedule.rs`](../crates/ocean-daemon/src/room_agent_schedule.rs)) | Start before the next time is saved, so a crash can repeat one | Stay as they are |

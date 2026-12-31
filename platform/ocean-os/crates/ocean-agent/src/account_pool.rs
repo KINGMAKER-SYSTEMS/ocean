@@ -753,6 +753,166 @@ mod tests {
         test_stub::set(None);
     }
 
+    /// How Anthropic refuses a key: always a 400 `invalid_request_error`.
+    fn anthropic_400(message: &str) -> ocean_protocol::Error {
+        let error = serde_json::json!({"type": "invalid_request_error", "message": message});
+        ocean_protocol::Error::ProviderError {
+            status: 400,
+            body: serde_json::json!({"type": "error", "error": error}).to_string(),
+        }
+    }
+
+    fn no_credit() -> ocean_protocol::Error {
+        anthropic_400("Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.")
+    }
+
+    /// Two API keys of two Anthropic organizations, as in one auth file.
+    fn anthropic_keys(memory: &Memory) -> (AccountPoolProvider, StreamOptions) {
+        let key = |label: &str, token: &str| {
+            let mut key = account(label, token);
+            key.credential.kind = CredentialKind::ApiKey;
+            key.account_id = None;
+            key
+        };
+        let pool = AccountPoolProvider::for_turn(
+            ProviderEnv::default(),
+            &ProviderId::Anthropic,
+            "gpt-test",
+            vec![key("main", "main-token"), key("2", "two-token")],
+            memory.health(),
+            None,
+            None,
+        );
+        let options = StreamOptions {
+            readiness_provider: Some("anthropic".into()),
+            readiness_observer: Some(crate::readiness_observer(
+                memory.0.path(),
+                ProviderId::Anthropic,
+                true,
+            )),
+            ..Default::default()
+        };
+        (pool.unwrap(), options)
+    }
+
+    fn asked() -> Vec<String> {
+        take_seen().into_iter().map(|(token, _)| token).collect()
+    }
+
+    /// The second organization serves the same request, later turns go straight
+    /// to it, and the first one is asked again after its rest, so credit bought
+    /// in the meantime counts without anyone doing anything.
+    #[tokio::test]
+    async fn an_anthropic_key_without_credit_hands_the_request_to_the_other_key() {
+        fn main_empty(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            match options.api_key.as_deref() {
+                Some("main-token") => Err(no_credit()),
+                _ => ok_stream(),
+            }
+        }
+
+        fn main_past_its_limit(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            match options.api_key.as_deref() {
+                Some("main-token") => Err(anthropic_400("You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.")),
+                _ => ok_stream(),
+            }
+        }
+
+        for (stub, reason) in [
+            (main_empty as test_stub::Stub, UnreadyReason::NoBalance),
+            (main_past_its_limit, UnreadyReason::QuotaExhausted),
+        ] {
+            take_seen();
+            test_stub::set(Some(stub));
+            let memory = Memory::new();
+            let context = Context::default();
+            let (pool, options) = anthropic_keys(&memory);
+            assert!(pool.stream(&model(), &context, &options).await.is_ok());
+            assert_eq!(asked(), ["main-token", "two-token"]);
+
+            let main = LoginKey::new(
+                &ProviderId::Anthropic,
+                &SecretString::new("main-token").unwrap(),
+            );
+            let table = memory.health().table();
+            // The whole key rests, not only this model.
+            let refusal = table.login_refusal(&main).expect("the empty key rests");
+            assert_eq!(refusal.reason, reason);
+            assert!((55..=60).contains(&table.left(refusal).as_secs()));
+
+            let (pool, options) = anthropic_keys(&memory);
+            assert!(pool.stream(&model(), &context, &options).await.is_ok());
+            assert_eq!(asked(), ["two-token"]);
+
+            test_stub::set(Some(always_ok));
+            let (pool, options) = anthropic_keys(&memory);
+            let pool = pool.with_clock(|| unix_secs() + 61);
+            assert!(pool.stream(&model(), &context, &options).await.is_ok());
+            assert_eq!(asked(), ["main-token"]);
+        }
+        test_stub::set(None);
+    }
+
+    #[tokio::test]
+    async fn two_anthropic_keys_without_credit_say_so() {
+        fn both_empty(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            Err(no_credit())
+        }
+
+        take_seen();
+        test_stub::set(Some(both_empty));
+        let memory = Memory::new();
+        let (pool, options) = anthropic_keys(&memory);
+        let error = pool
+            .stream(&model(), &Context::default(), &options)
+            .await
+            .err()
+            .expect("both keys are empty");
+        assert_eq!(asked(), ["main-token", "two-token"]);
+        assert_eq!(error.failure().class, FailureClass::NoBalance);
+        assert!(error.to_string().contains("credit balance is too low"));
+        test_stub::set(None);
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_bad_request_stays_with_its_key() {
+        fn malformed(
+            _: &Model,
+            options: &StreamOptions,
+        ) -> ocean_protocol::Result<AssistantMessageEventStream> {
+            record(options);
+            Err(anthropic_400(
+                "messages.0.content: Your credit balance is too low to access the Anthropic API",
+            ))
+        }
+
+        take_seen();
+        test_stub::set(Some(malformed));
+        let memory = Memory::new();
+        let (pool, options) = anthropic_keys(&memory);
+        let error = pool
+            .stream(&model(), &Context::default(), &options)
+            .await
+            .err()
+            .expect("the request is malformed");
+        assert_eq!(asked(), ["main-token"]);
+        assert_eq!(error.failure().class, FailureClass::BadRequest);
+        assert!(!memory.health().table().any_rests());
+        test_stub::set(None);
+    }
+
     fn model_not_included() -> ocean_protocol::Error {
         ocean_protocol::Error::ProviderError {
             status: 429,

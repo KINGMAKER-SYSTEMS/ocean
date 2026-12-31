@@ -100,6 +100,8 @@ const COMPLETE: &str = "
         WHERE from_session IS NOT NULL AND kind <> 'job';
     CREATE INDEX IF NOT EXISTS session_messages_chain
         ON session_messages (origin) WHERE from_session IS NOT NULL AND kind <> 'job';
+    CREATE INDEX IF NOT EXISTS session_messages_unsent_failed
+        ON session_messages (finished_ms) WHERE from_session IS NULL AND state = 'failed';
     UPDATE session_messages SET origin = id WHERE origin IS NULL;
 ";
 
@@ -112,6 +114,7 @@ const LIST: &str = "
            origin, depth, deadline_ms, not_before_ms, reply, NULL AS settings, woken, about
     FROM session_messages
     WHERE kind NOT IN ('job', 'asked') AND (?1 IS NULL OR to_session = ?1) AND (?2 IS NULL OR state = ?2)
+      AND (?4 IS NULL OR origin = ?4)
     ORDER BY created_ms DESC, rowid DESC LIMIT ?3
 ";
 
@@ -129,6 +132,14 @@ const NEXT_OF_EACH_SESSION: &str = "
     ORDER BY created_ms, rowid
 ";
 
+/// The newest rows that no session sent and that ended badly, without their texts.
+/// A session is told of its own; these have nobody but a person.
+const UNSENT_FAILED: &str = "
+    SELECT * FROM session_messages
+    WHERE from_session IS NULL AND kind NOT IN ('job', 'asked') AND state = 'failed'
+      AND finished_ms >= ?1
+    ORDER BY finished_ms DESC, rowid DESC LIMIT ?2
+";
 /// Create the table, or add what an earlier version of it did not have.
 fn migrate(conn: &mut Connection) -> Result<()> {
     // Serialize inspection and ALTER across concurrent store openers.
@@ -550,6 +561,15 @@ pub(super) fn parse_id(value: &str) -> Result<RequestId> {
         .map_err(|_| RoomStoreError::Encode("invalid session message id".into()))
 }
 
+/// A row as the list of what needs a person shows it: no request, result or
+/// settings.
+fn no_text(mut message: SessionMessage) -> SessionMessage {
+    message.result = None;
+    message.body = None;
+    message.settings = None;
+    message
+}
+
 pub(super) fn read_row(row: &Row<'_>) -> Result<SessionMessage> {
     let id = |name: &str| {
         let id = row.get::<_, Option<String>>(name)?;
@@ -700,21 +720,35 @@ impl SessionMessageStore {
             .collect()
     }
 
-    /// The newest rows, optionally of one session or state, without the
-    /// requests and results.
+    /// The newest rows, optionally of one session, state or chain, without the
+    /// requests and results. A chain is every row whose `origin` is that message,
+    /// the first one included.
     pub fn list(
         &self,
         session: Option<SessionId>,
         state: Option<SessionMessageState>,
         limit: u32,
+        origin: Option<RequestId>,
     ) -> Result<Vec<SessionMessage>> {
         let mut statement = self.conn.prepare(LIST)?;
         let session = session.map(|id| id.to_string());
         let state = state.map(SessionMessageState::as_str);
-        let rows = statement.query_map(params![session, state, limit], |row| Ok(read_row(row)))?;
+        let origin = origin.map(|id| id.to_string());
+        let rows = statement.query_map(params![session, state, limit, origin], |row| {
+            Ok(read_row(row))
+        })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .collect()
+    }
+
+    /// The newest rows that no session sent and that failed since `oldest_ms`.
+    /// Without the requests and results, so a list may show them to anybody.
+    pub fn unsent_failed(&self, oldest_ms: i64, limit: u32) -> Result<Vec<SessionMessage>> {
+        let mut statement = self.conn.prepare(UNSENT_FAILED)?;
+        let rows = statement.query_map(params![oldest_ms, limit], |row| Ok(read_row(row)))?;
+        let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter().map(|row| row.map(no_text)).collect()
     }
 
     /// Ask messages to stop, and all beneath them. One without a turn ends at
@@ -1512,8 +1546,13 @@ mod tests {
         store
             .finish(first, SessionMessageState::Done, None, Some("{}"), 40)
             .unwrap();
-        let list = |session: Option<u128>, state, limit| -> Vec<u128> {
-            let rows = store.list(session.map(SessionId::from_u128), state, limit);
+        let chain = |session: Option<u128>, state, limit, origin: Option<u128>| -> Vec<u128> {
+            let rows = store.list(
+                session.map(SessionId::from_u128),
+                state,
+                limit,
+                origin.map(RequestId::from_u128),
+            );
             let rows = rows.unwrap();
             assert!(rows
                 .iter()
@@ -1521,6 +1560,7 @@ mod tests {
             rows.iter().map(|row| row.id.as_u128()).collect()
         };
         use SessionMessageState::{Done, Failed, Running};
+        let list = |session, state, limit| chain(session, state, limit, None);
         // Of two rows of the same moment, the one added later is the newer.
         assert_eq!(list(None, None, 10), [4, 2, 3, 1]);
         assert_eq!(list(None, None, 3), [4, 2, 3]);
@@ -1530,6 +1570,25 @@ mod tests {
         assert_eq!(list(Some(9), Some(Done), 10), [1]);
         assert_eq!(list(Some(8), Some(Failed), 10), []);
         assert_eq!(list(Some(7), None, 10), []);
+        // A chain is its first message and all beneath it, newest first, and
+        // combines with the other filters and the limit.
+        let mut beneath = message(5, SessionMessageState::Running);
+        beneath.to_session = Some(SessionId::from_u128(8));
+        beneath.origin = RequestId::from_u128(1);
+        beneath.depth = 1;
+        store.insert(&beneath).unwrap();
+        let mut other = message(6, SessionMessageState::Failed);
+        other.to_session = Some(SessionId::from_u128(8));
+        other.origin = RequestId::from_u128(9);
+        other.depth = 1;
+        store.insert(&other).unwrap();
+        assert_eq!(chain(None, None, 10, Some(1)), [5, 1]);
+        assert_eq!(chain(None, None, 10, Some(9)), [6]);
+        assert_eq!(chain(None, None, 1, Some(1)), [5]);
+        assert_eq!(chain(None, Some(Running), 10, Some(1)), [5]);
+        assert_eq!(chain(Some(8), None, 10, Some(1)), [5]);
+        assert_eq!(chain(Some(9), None, 10, Some(1)), [1]);
+        assert_eq!(chain(None, None, 10, Some(7)), []);
     }
 
     #[test]
@@ -1540,12 +1599,91 @@ mod tests {
             .prepare(&format!("EXPLAIN QUERY PLAN {LIST}"))
             .unwrap();
         let none = None::<&str>;
-        let plan = explain.query_map(params![none, none, 200], |step| step.get("detail"));
+        let plan = explain.query_map(params![none, none, 200, none], |step| step.get("detail"));
         let plan: Vec<String> = plan.unwrap().collect::<rusqlite::Result<_>>().unwrap();
         assert_eq!(
             plan,
             ["SCAN session_messages USING INDEX session_messages_created"]
         );
+    }
+
+    #[test]
+    fn what_no_session_sent_and_failed_is_found_without_reading_the_table() {
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        let mut explain = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {UNSENT_FAILED}"))
+            .unwrap();
+        let plan = explain.query_map(params![0_i64, 200_u32], |step| {
+            step.get::<_, String>("detail")
+        });
+        let plan: Vec<String> = plan.unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(
+            plan,
+            ["SEARCH session_messages USING INDEX session_messages_unsent_failed (finished_ms>?)"]
+        );
+    }
+
+    #[test]
+    fn the_unsent_that_failed_are_listed_newest_first_without_their_texts() {
+        use SessionMessageState::{Cancelled, Done, Failed};
+        let store = SessionMessageStore::open_in_memory().unwrap();
+        // 1: sent by a session, 2: ended well, 3: cancelled, 4: a job.
+        let sent = SessionMessage {
+            from_session: Some(SessionId::from_u128(9)),
+            ..message(1, Failed)
+        };
+        store.insert(&sent).unwrap();
+        store
+            .finish(sent.id, Failed, Some("deadline"), Some("{}"), 1_001)
+            .unwrap();
+        for (id, state) in [
+            (2, Done),
+            (3, Cancelled),
+            (4, Failed),
+            (6, Failed),
+            (7, Failed),
+        ] {
+            let mut row = message(id, state);
+            row.to_session = None;
+            row.from_label = "grokbot".into();
+            if id == 4 {
+                row.kind = SessionMessage::JOB.into();
+            }
+            row.settings = Some("{}".into());
+            store.insert(&row).unwrap();
+            store
+                .finish(
+                    row.id,
+                    state,
+                    Some("deadline"),
+                    Some("{}"),
+                    1_000 + id as i64,
+                )
+                .unwrap();
+        }
+        let listed = |oldest_ms: i64, limit: u32| {
+            store
+                .unsent_failed(oldest_ms, limit)
+                .unwrap()
+                .into_iter()
+                .map(|row| (row.id.as_u128(), row.reason.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            listed(0, 10),
+            [(7, Some("deadline".into())), (6, Some("deadline".into()))]
+        );
+        // Row 6 ended at 1006, which is older than this.
+        assert_eq!(listed(1_007, 10), [(7, Some("deadline".into()))]);
+        assert_eq!(listed(0, 1), [(7, Some("deadline".into()))]);
+        assert_eq!(listed(2_000, 10), []);
+        let row = store.unsent_failed(0, 10).unwrap().remove(0);
+        assert_eq!(
+            (&row.result, &row.body, &row.settings),
+            (&None, &None, &None)
+        );
+        assert_eq!(row.from_label, "grokbot");
     }
 
     #[test]
