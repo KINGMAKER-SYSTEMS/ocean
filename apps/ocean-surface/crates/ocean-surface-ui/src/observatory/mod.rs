@@ -5,6 +5,7 @@ pub mod layout;
 pub mod reducer;
 pub mod replay;
 pub mod scene;
+pub mod shelf;
 
 use leptos::prelude::*;
 
@@ -13,10 +14,12 @@ use adapter::ObservatoryClient;
 use domain::IntegrityState;
 use inspector::{ExecutionInspector, SemanticExecutionList};
 use scene::FloorScene;
+use shelf::{attention_shelf, AttentionShelf};
 
 #[component]
 pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
     let client = ObservatoryClient::new();
+    let shelf = Memo::new(move |_| attention_shelf(&client.state.get().attention));
     let selected = RwSignal::new(None::<String>);
     let semantic_view = RwSignal::new(forced_colors_active());
     let replay = RwSignal::new(false);
@@ -107,30 +110,40 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 </div>
             </header>
 
-            <Show when=move || !client.state.get().attention.is_empty()>
-                <section class="ocean-floor__attention" aria-label="Needs attention">
-                    <strong>"Needs attention"</strong>
-                    <div class="ocean-floor__attention-items">
-                        <For
-                            each=move || client.state.get().attention
-                            key=|item| format!("{}:{}", item.execution_id, item.reason)
-                            children=move |item| {
-                                let execution_id = item.execution_id.clone();
-                                view! {
-                                    <button
-                                        type="button"
-                                        class=format!("ocean-floor__attention-item is-{}", item.priority.label())
-                                        on:click=move |_| selected.set(Some(execution_id.clone()))
-                                    >
-                                        <span class="ocean-floor__priority-shape" aria-hidden="true"></span>
-                                        <span>{item.reason.replace('_', " ")}</span>
-                                    </button>
+            <section class="ocean-floor__attention" aria-label="Needs attention">
+                <strong>"Needs attention"</strong>
+                <div class="ocean-floor__attention-items">
+                    <Show
+                        when=move || !shelf.with(AttentionShelf::is_empty)
+                        fallback=move || view! {
+                            <For
+                                each=move || shelf.with(|shelf| shelf.visible.clone())
+                                key=|item| format!("{}:{}", item.execution_id, item.reason)
+                                children=move |item| {
+                                    let execution_id = item.execution_id.clone();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class=format!("ocean-floor__attention-item is-{}", item.priority.label())
+                                            on:click=move |_| selected.set(Some(execution_id.clone()))
+                                        >
+                                            <span class="ocean-floor__priority-shape" aria-hidden="true"></span>
+                                            <span>{item.reason.replace('_', " ")}</span>
+                                        </button>
+                                    }
                                 }
-                            }
-                        />
-                    </div>
-                </section>
-            </Show>
+                            />
+                            <Show when=move || shelf.with(|shelf| shelf.hidden > 0)>
+                                <span class="ocean-floor__attention-more">
+                                    {move || shelf.with(AttentionShelf::more_label)}
+                                </span>
+                            </Show>
+                        }
+                    >
+                        <p class="ocean-floor__attention-empty">{shelf::EMPTY_SHELF_TEXT}</p>
+                    </Show>
+                </div>
+            </section>
 
             <Show when=move || client.state.get().integrity != IntegrityState::Live>
                 <div class="ocean-floor__integrity" role="status">
