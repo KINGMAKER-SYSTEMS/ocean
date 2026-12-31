@@ -392,7 +392,7 @@ mod tests {
             Some(tasks[0].clone())
         );
         assert_eq!(store.task_news(HELPER, None).unwrap().open, 0);
-        let listed = store.list(None, None, 9).unwrap();
+        let listed = store.list(None, None, 9, None).unwrap();
         let mut kinds: Vec<_> = listed.iter().map(|row| row.kind.as_str()).collect();
         kinds.sort_unstable();
         assert_eq!(kinds, ["question", "task", "task"]);

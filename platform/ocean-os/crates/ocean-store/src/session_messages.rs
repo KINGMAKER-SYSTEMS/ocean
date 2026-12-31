@@ -112,6 +112,7 @@ const LIST: &str = "
            origin, depth, deadline_ms, not_before_ms, reply, NULL AS settings, woken, about
     FROM session_messages
     WHERE kind NOT IN ('job', 'asked') AND (?1 IS NULL OR to_session = ?1) AND (?2 IS NULL OR state = ?2)
+      AND (?4 IS NULL OR origin = ?4)
     ORDER BY created_ms DESC, rowid DESC LIMIT ?3
 ";
 
@@ -700,18 +701,23 @@ impl SessionMessageStore {
             .collect()
     }
 
-    /// The newest rows, optionally of one session or state, without the
-    /// requests and results.
+    /// The newest rows, optionally of one session, state or chain, without the
+    /// requests and results. A chain is every row whose `origin` is that message,
+    /// the first one included.
     pub fn list(
         &self,
         session: Option<SessionId>,
         state: Option<SessionMessageState>,
         limit: u32,
+        origin: Option<RequestId>,
     ) -> Result<Vec<SessionMessage>> {
         let mut statement = self.conn.prepare(LIST)?;
         let session = session.map(|id| id.to_string());
         let state = state.map(SessionMessageState::as_str);
-        let rows = statement.query_map(params![session, state, limit], |row| Ok(read_row(row)))?;
+        let origin = origin.map(|id| id.to_string());
+        let rows = statement.query_map(params![session, state, limit, origin], |row| {
+            Ok(read_row(row))
+        })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .collect()
@@ -1512,8 +1518,13 @@ mod tests {
         store
             .finish(first, SessionMessageState::Done, None, Some("{}"), 40)
             .unwrap();
-        let list = |session: Option<u128>, state, limit| -> Vec<u128> {
-            let rows = store.list(session.map(SessionId::from_u128), state, limit);
+        let chain = |session: Option<u128>, state, limit, origin: Option<u128>| -> Vec<u128> {
+            let rows = store.list(
+                session.map(SessionId::from_u128),
+                state,
+                limit,
+                origin.map(RequestId::from_u128),
+            );
             let rows = rows.unwrap();
             assert!(rows
                 .iter()
@@ -1521,6 +1532,7 @@ mod tests {
             rows.iter().map(|row| row.id.as_u128()).collect()
         };
         use SessionMessageState::{Done, Failed, Running};
+        let list = |session, state, limit| chain(session, state, limit, None);
         // Of two rows of the same moment, the one added later is the newer.
         assert_eq!(list(None, None, 10), [4, 2, 3, 1]);
         assert_eq!(list(None, None, 3), [4, 2, 3]);
@@ -1530,6 +1542,25 @@ mod tests {
         assert_eq!(list(Some(9), Some(Done), 10), [1]);
         assert_eq!(list(Some(8), Some(Failed), 10), []);
         assert_eq!(list(Some(7), None, 10), []);
+        // A chain is its first message and all beneath it, newest first, and
+        // combines with the other filters and the limit.
+        let mut beneath = message(5, SessionMessageState::Running);
+        beneath.to_session = Some(SessionId::from_u128(8));
+        beneath.origin = RequestId::from_u128(1);
+        beneath.depth = 1;
+        store.insert(&beneath).unwrap();
+        let mut other = message(6, SessionMessageState::Failed);
+        other.to_session = Some(SessionId::from_u128(8));
+        other.origin = RequestId::from_u128(9);
+        other.depth = 1;
+        store.insert(&other).unwrap();
+        assert_eq!(chain(None, None, 10, Some(1)), [5, 1]);
+        assert_eq!(chain(None, None, 10, Some(9)), [6]);
+        assert_eq!(chain(None, None, 1, Some(1)), [5]);
+        assert_eq!(chain(None, Some(Running), 10, Some(1)), [5]);
+        assert_eq!(chain(Some(8), None, 10, Some(1)), [5]);
+        assert_eq!(chain(Some(9), None, 10, Some(1)), [1]);
+        assert_eq!(chain(None, None, 10, Some(7)), []);
     }
 
     #[test]
@@ -1540,7 +1571,7 @@ mod tests {
             .prepare(&format!("EXPLAIN QUERY PLAN {LIST}"))
             .unwrap();
         let none = None::<&str>;
-        let plan = explain.query_map(params![none, none, 200], |step| step.get("detail"));
+        let plan = explain.query_map(params![none, none, 200, none], |step| step.get("detail"));
         let plan: Vec<String> = plan.unwrap().collect::<rusqlite::Result<_>>().unwrap();
         assert_eq!(
             plan,
