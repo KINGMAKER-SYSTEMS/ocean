@@ -200,6 +200,28 @@
   box-shadow: var(--elev-1);
 }
 
+.ocean-floor__attention-entry {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.ocean-floor__attention-dismiss {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  color: var(--fg-3);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.ocean-floor__attention-dismiss:hover,
+.ocean-floor__attention-dismiss:focus-visible {
+  color: var(--fg-2);
+}
+
 .ocean-floor__priority-shape {
   width: 8px;
   height: 8px;
@@ -597,7 +619,7 @@
 
 .ocean-floor__execution-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 11px;
   width: 100%;
@@ -621,6 +643,31 @@
   height: 8px;
   background: var(--warn);
   border-radius: var(--radius-pill);
+}
+
+.ocean-floor__activity-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.ocean-floor__activity-pills:empty {
+  display: none;
+}
+
+.ocean-floor__pill {
+  overflow: hidden;
+  max-width: 160px;
+  padding: 2px 7px;
+  color: var(--fg-2);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ocean-floor__lamp.is-complete {
