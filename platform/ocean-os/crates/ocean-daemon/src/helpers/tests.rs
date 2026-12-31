@@ -1074,14 +1074,21 @@ async fn a_helper_sends_a_note_to_the_session_that_gave_it_its_task() {
     });
     let turn = fixture.say(json!({})).await;
     fixture.is(turn, Done).await;
-    let chat = fixture.chat;
-    let notes = wait_for("a note", async || {
-        Some(notes_of(&fixture, chat).await).filter(|notes| !notes.is_empty())
-    })
-    .await;
-    assert_eq!(notes[0].result.as_deref(), Some("half done"));
     let outer = fixture.tasks().await.remove(0);
-    assert_eq!(notes[0].from_session, outer.to_session);
+    let chat = fixture.chat;
+    let saved = fixture.saved(chat);
+    assert_eq!(saved.matches("half done").count(), 1, "{saved}");
+    assert!(
+        saved.contains(&format!(
+            "kind=\"note\" session=\"{}\"",
+            outer.to_session.unwrap()
+        )),
+        "{saved}"
+    );
+    assert!(
+        notes_of(&fixture, chat).await.is_empty(),
+        "the chat's own turn read it"
+    );
 }
 
 #[tokio::test]
