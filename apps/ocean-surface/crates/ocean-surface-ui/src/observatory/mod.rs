@@ -5,8 +5,8 @@ pub mod layout;
 pub mod reducer;
 pub mod replay;
 pub mod scene;
-pub mod shelf;
 pub mod semantic_list;
+pub mod shelf;
 
 use leptos::prelude::*;
 
@@ -15,8 +15,8 @@ use adapter::ObservatoryClient;
 use domain::IntegrityState;
 use inspector::ExecutionInspector;
 use scene::FloorScene;
-use shelf::{attention_shelf, AttentionShelf};
 use semantic_list::SemanticExecutionList;
+use shelf::{attention_shelf, AttentionShelf};
 
 #[component]
 pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
