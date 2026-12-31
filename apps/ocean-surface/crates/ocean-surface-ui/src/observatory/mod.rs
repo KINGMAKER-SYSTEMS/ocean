@@ -1,6 +1,7 @@
 pub mod activity_pills;
 pub mod adapter;
 pub mod domain;
+pub mod floor_body;
 pub mod inspector;
 pub mod layout;
 pub mod reducer;
@@ -14,6 +15,7 @@ use leptos::prelude::*;
 use crate::daemon::Daemon;
 use adapter::ObservatoryClient;
 use domain::IntegrityState;
+use floor_body::{connection_details, floor_body, FloorBody, UNABLE_TO_CONNECT};
 use inspector::ExecutionInspector;
 use scene::FloorScene;
 use semantic_list::SemanticExecutionList;
@@ -113,6 +115,16 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 </div>
             </header>
 
+            <Show
+                when=move || floor_body(client.state.get().integrity) == FloorBody::Normal
+                fallback=move || view! {
+                    <div class="ocean-floor__unreachable" role="alert">
+                        <strong>{UNABLE_TO_CONNECT}</strong>
+                        <p>{move || connection_details(client.state.get().last_error.as_deref())}</p>
+                        <button type="button" on:click=move |_| refresh_or_resume()>"Retry"</button>
+                    </div>
+                }
+            >
             <section class="ocean-floor__attention" aria-label="Needs attention">
                 <strong>"Needs attention"</strong>
                 <div class="ocean-floor__attention-items">
@@ -233,6 +245,7 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 <output>{move || client.state.get().cursor}</output>
                 <button type="button" on:click=move |_| refresh_or_resume()>"Refresh"</button>
             </footer>
+            </Show>
 
             <Show when=move || client.loading.get() && client.state.get().nodes.is_empty()>
                 <div class="ocean-floor__loading" role="status">
