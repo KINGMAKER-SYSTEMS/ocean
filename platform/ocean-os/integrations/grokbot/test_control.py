@@ -18,6 +18,8 @@ class FakeDaemon:
         self.cancel_reply = None
         self.permissions = []
         self.malformed_registry = False
+        self.accepted = {}
+        self.lose_ack = False
 
     def request(self, method, path, body=None):
         self.calls.append((method,path,body))
@@ -30,11 +32,19 @@ class FakeDaemon:
         if path.startswith('/v1/agents/'): return {'ok':True,'agent':{'config':{}}}
         if path=='/v1/agent/turns':
             if self.fail_start: raise Refused('simulated unknown ACK')
+            mid = body.get('message_id')
+            if mid in self.accepted:
+                return self.accepted[mid]
             sid = body.get('session_id') or str(uuid.uuid4())
             rid = str(uuid.uuid4())
             self.requests.append({'request_id':rid,'session_id':sid,'state':'running'})
             self.sessions[sid]={'cwd':body['cwd'],'transcript':[{'role':'user','text':body['prompt'],'timestamp_ms':int(time.time()*1000)}]}
-            return {'ok':True,'turn_id':rid,'session_id':sid}
+            reply = {'ok':True,'turn_id':rid,'session_id':sid}
+            if mid: self.accepted[mid] = reply
+            if self.lose_ack:
+                self.lose_ack = False
+                raise Refused('simulated lost ACK')
+            return reply
         if path=='/v1/requests': return {'requests':{} if self.malformed_registry else self.requests}
         if path.startswith('/v1/sessions/'):
             sid=path.split('/')[3].split('?')[0]
@@ -93,11 +103,70 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(a['task_id'],b['task_id'])
         self.assertEqual(sum(p=='/v1/agent/turns' for _,p,_ in self.daemon.calls),1)
         # A different key may start another task when workspace sharing is allowed.
-        # The unresolved dispatch itself stays held and is not reset or replayed.
+        # While the daemon stays unreachable the unresolved dispatch stays held.
         other=self.start(operation_key='new-key')
         self.assertEqual(other['status'],'unresolved')
         self.assertNotEqual(other['task_id'],a['task_id'])
         self.assertEqual(self.c.refresh(a['task_id'])['status'],'unresolved')
+        self.assertEqual(len(self.daemon.requests),0)
+
+    def test_lost_ack_is_recovered_by_refresh_without_a_second_turn(self):
+        self.daemon.lose_ack=True
+        a=self.start()
+        self.assertEqual(a['status'],'unresolved')
+        first=self.daemon.accepted[self.store.job(a['task_id'])['message_id']]
+        refreshed=self.c.refresh(a['task_id'])
+        self.assertEqual(refreshed['status'],'running')
+        self.assertEqual(refreshed['request_id'],first['turn_id'])
+        self.assertEqual(refreshed['session_id'],first['session_id'])
+        self.assertEqual(len(self.daemon.requests),1)
+        posts=[b for m,p,b in self.daemon.calls if p=='/v1/agent/turns']
+        self.assertEqual(len(posts),2)
+        self.assertEqual(posts[0],posts[1])
+        self.assertIsNone(self.store.job(a['task_id'])['prompt'])
+        # Running now: another refresh posts nothing more.
+        self.c.refresh(a['task_id'])
+        self.assertEqual(sum(p=='/v1/agent/turns' for _,p,_ in self.daemon.calls),2)
+
+    def test_unresolved_task_stops_holding_capacity_once_recovered(self):
+        c=Controller(self.daemon,self.store,{'posting':str(self.home)},allow_shared_workspace=False)
+        self.daemon.lose_ack=True
+        a=c.submit({'workspace':'posting','model':'claude','instruction':'one','operation_key':'k1'})
+        self.assertEqual(a['status'],'unresolved')
+        self.daemon.fail_start=True
+        with self.assertRaises(Refused): c.submit({'workspace':'posting','model':'claude','instruction':'two','operation_key':'k2'})
+        self.daemon.fail_start=False
+        # The next dispatch first recovers the held one, which is a real running turn now.
+        with self.assertRaises(Refused): c.submit({'workspace':'posting','model':'claude','instruction':'two','operation_key':'k3'})
+        self.assertEqual(self.store.job(a['task_id'])['status'],'running')
+        self.assertEqual(len(self.daemon.requests),1)
+
+    def test_message_id_is_stable_per_dispatch_and_differs_between_followups(self):
+        a=self.start()
+        mid=self.store.job(a['task_id'])['message_id']
+        sent=[b for m,p,b in self.daemon.calls if p=='/v1/agent/turns'][0]['message_id']
+        self.assertEqual(sent,mid)
+        self.daemon.requests[0]['state']='completed'
+        self.c.refresh(a['task_id'])
+        self.c.submit({'task_id':a['task_id'],'instruction':'again','operation_key':'f1'},followup=True)
+        self.assertNotEqual(self.store.job(a['task_id'])['message_id'],mid)
+
+    def test_existing_database_gains_message_id_columns(self):
+        import sqlite3
+        path=self.home/'old'
+        db=sqlite3.connect(path)
+        db.execute('CREATE TABLE jobs (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, model TEXT NOT NULL, session_id TEXT, request_id TEXT, token TEXT NOT NULL, status TEXT NOT NULL, started REAL NOT NULL, deadline REAL NOT NULL, output TEXT, last_error TEXT, prompt_hash TEXT)')
+        db.execute("INSERT INTO jobs VALUES ('00000000-0000-4000-8000-000000000001','posting','claude',NULL,NULL,'t','dispatching',1,2,NULL,NULL,'h')")
+        db.commit(); db.close()
+        store=Store(path)
+        jid='00000000-0000-4000-8000-000000000001'
+        job=store.job(jid)
+        self.assertEqual(job['status'],'unresolved')
+        self.assertIsNone(job['message_id'])
+        c=Controller(self.daemon,store,{'posting':str(self.home)})
+        self.assertEqual(c.refresh(jid)['status'],'unresolved')
+        self.assertEqual(self.daemon.requests,[])
+        store.db.close()
 
     def test_restarted_dispatch_reservation_is_not_replayed(self):
         self.daemon.fail_start=True
@@ -106,6 +175,19 @@ class ControlTests(unittest.TestCase):
         self.store=Store(self.home/'db')
         c=Controller(self.daemon,self.store,{'posting':str(self.home)})
         self.assertEqual(c.refresh(result['task_id'])['status'],'unresolved')
+        # Killed between dispatch and ACK: the daemon accepted it; refresh recovers the same turn.
+        self.daemon.fail_start=False
+        self.daemon.lose_ack=True
+        killed=c.submit({'workspace':'posting','model':'claude','instruction':'x','operation_key':'k9'})
+        self.store.update(killed['task_id'],status='dispatching')
+        self.store.db.close()
+        self.store=Store(self.home/'db')
+        c=Controller(self.daemon,self.store,{'posting':str(self.home)})
+        self.assertEqual(self.store.job(killed['task_id'])['status'],'unresolved')
+        self.assertEqual(c.refresh(killed['task_id'])['status'],'running')
+        # One turn per task: the earlier held task is recovered by the same refresh path.
+        self.assertEqual(len(self.daemon.requests),2)
+        self.assertEqual(len({r['request_id'] for r in self.daemon.requests}),2)
 
     def test_models_filter_unready_and_explicit_grants(self):
         c=Controller(self.daemon,self.store,{'posting':str(self.home)},models=['glm'])

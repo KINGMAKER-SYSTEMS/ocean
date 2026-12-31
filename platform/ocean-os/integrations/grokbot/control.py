@@ -607,11 +607,16 @@ class Store:
             id TEXT PRIMARY KEY, workspace TEXT NOT NULL, model TEXT NOT NULL,
             session_id TEXT, request_id TEXT, token TEXT NOT NULL,
             status TEXT NOT NULL, started REAL NOT NULL, deadline REAL NOT NULL,
-            output TEXT, last_error TEXT, prompt_hash TEXT);
+            output TEXT, last_error TEXT, prompt_hash TEXT, message_id TEXT, prompt TEXT);
           CREATE TABLE IF NOT EXISTS operations (
             key TEXT PRIMARY KEY, digest TEXT NOT NULL, job_id TEXT NOT NULL,
             state TEXT NOT NULL, reply TEXT);
         ''')
+        have = {row['name'] for row in self.db.execute('PRAGMA table_info(jobs)')}
+        with self.db:
+            for column in ('message_id','prompt'):
+                if column not in have:
+                    self.db.execute('ALTER TABLE jobs ADD COLUMN %s TEXT' % column)
         # A previous process could have died after dispatch but before its ACK.
         with self.db:
             self.db.execute("UPDATE jobs SET status='unresolved' WHERE status='dispatching'")
@@ -626,7 +631,7 @@ class Store:
         return [dict(row) for row in self.db.execute('SELECT * FROM jobs ORDER BY started DESC')]
 
     def update(self, key, **values):
-        allowed = {'status', 'session_id', 'request_id', 'token', 'model', 'started', 'deadline', 'output', 'last_error'}
+        allowed = {'status', 'session_id', 'request_id', 'token', 'model', 'started', 'deadline', 'output', 'last_error', 'message_id', 'prompt'}
         if not values or not set(values) <= allowed:
             raise Refused('invalid state update')
         with self.db:
@@ -649,11 +654,11 @@ class Store:
             if new:
                 if self.db.execute('SELECT count(*) FROM jobs').fetchone()[0] >= self.max_tasks:
                     raise Refused('task retention limit reached; operator maintenance required')
-                self.db.execute('INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', tuple(job[k] for k in
-                                ('id','workspace','model','session_id','request_id','token','status','started','deadline','output','last_error','prompt_hash')))
+                self.db.execute('INSERT INTO jobs (id,workspace,model,session_id,request_id,token,status,started,deadline,output,last_error,prompt_hash,message_id,prompt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', tuple(job[k] for k in
+                                ('id','workspace','model','session_id','request_id','token','status','started','deadline','output','last_error','prompt_hash','message_id','prompt')))
             else:
-                self.db.execute("UPDATE jobs SET status='dispatching', request_id=NULL, token=?, model=?, started=?, deadline=?, prompt_hash=?, output=NULL, last_error=NULL WHERE id=?",
-                                (job['token'],job['model'],job['started'],job['deadline'],job['prompt_hash'],job['id']))
+                self.db.execute("UPDATE jobs SET status='dispatching', request_id=NULL, token=?, model=?, started=?, deadline=?, prompt_hash=?, output=NULL, last_error=NULL, message_id=?, prompt=? WHERE id=?",
+                                (job['token'],job['model'],job['started'],job['deadline'],job['prompt_hash'],job['message_id'],job['prompt'],job['id']))
             self.db.execute('INSERT INTO operations VALUES (?,?,?,?,NULL)', (key,digest,job['id'],'attempting'))
 
     def finish_operation(self, key, reply):
@@ -844,6 +849,8 @@ class Controller:
                     self.store.update(job['id'],output=self._output(job))
                 return self.public(self.store.job(key))
             if job['status'] in {'dispatching','unresolved'} and not job['request_id']:
+                if job.get('message_id') and job.get('prompt') is not None:
+                    return self._redispatch(job)
                 return self.public(job)
             rows = self.daemon.request('GET','/v1/requests').get('requests')
             if not isinstance(rows,list) or not all(isinstance(r,dict) for r in rows):
@@ -862,6 +869,34 @@ class Controller:
                     fields['output'] = self._output(job)
                 self.store.update(job['id'],**fields)
             return self.public(self.store.job(key))
+
+    def _payload(self, job):
+        payload = {'prompt':job['prompt'],'cwd':self.workspaces[job['workspace']],'model_id':job['model'],
+                   'client_type':'grokbot','decision_token':job['token'],'advisor':{'enabled':False},
+                   'message_id':job['message_id']}
+        if job['session_id']: payload['session_id']=job['session_id']
+        if self.agent: payload['agent']=self.agent
+        return payload
+
+    def _post(self, job):
+        # The daemon answers a repeated message_id with the first turn and starts nothing new.
+        response = self.daemon.request('POST','/v1/agent/turns',self._payload(job))
+        if response.get('ok') is not True:
+            raise Refused('dispatch not acknowledged')
+        turn = identifier(response.get('turn_id'))
+        session = identifier(response.get('session_id'))
+        if job['session_id'] and session != job['session_id']:
+            raise Refused('dispatch session mismatch')
+        self.store.update(job['id'],status='running',request_id=turn,session_id=session,prompt=None,last_error=None)
+
+    def _redispatch(self, job):
+        try:
+            if job['workspace'] not in self.workspaces:
+                raise Refused('workspace is not granted')
+            self._post(job)
+        except (Refused, OSError, sqlite3.Error):
+            return self.public(job)
+        return self.public(self.store.job(job['id']))
 
     def submit(self, args, followup=False):
         with self.lock:
@@ -890,7 +925,7 @@ class Controller:
             if type(timeout) is not int or not 30 <= timeout <= 1800:
                 raise Refused('timeout must be 30 through 1800 seconds')
             for other in self.store.jobs():
-                if other['status'] in ACTIVE and (other['status'] not in {'unresolved','dispatching'} or other['request_id']):
+                if other['status'] in ACTIVE and (other['status'] not in {'unresolved','dispatching'} or other['request_id'] or other.get('message_id')):
                     try: self.refresh(other['id'])
                     except Refused: pass
             active = [j for j in self.store.jobs() if j['status'] in ACTIVE]
@@ -900,23 +935,15 @@ class Controller:
                 if response.get('ok') is not True or not isinstance(response.get('agent'),dict):
                     raise Refused('configured controller agent does not resolve')
             now = time.time()
-            job = {'id':current['id'] if current else str(uuid.uuid4()),'workspace':workspace,'model':model,
+            job_id = current['id'] if current else str(uuid.uuid4())
+            job = {'id':job_id,'workspace':workspace,'model':model,
                    'session_id':current['session_id'] if current else None,'request_id':None,'token':secrets.token_urlsafe(48),
-                   'status':'dispatching','started':now,'deadline':now+timeout,'output':None,'last_error':None,'prompt_hash':hashlib.sha256(instruction.encode()).hexdigest()}
+                   'status':'dispatching','started':now,'deadline':now+timeout,'output':None,'last_error':None,'prompt_hash':hashlib.sha256(instruction.encode()).hexdigest(),
+                   # Stable per dispatch: a follow-up re-dispatches the same job under its own operation key.
+                   'message_id':'grokbot-'+hashlib.sha256((job_id+':'+key).encode()).hexdigest()[:32],'prompt':instruction}
             self.store.reserve(key,digest,job,not followup)
-            payload = {'prompt':instruction,'cwd':self.workspaces[workspace],'model_id':model,
-                       'client_type':'grokbot','decision_token':job['token'],'advisor':{'enabled':False}}
-            if current: payload['session_id']=current['session_id']
-            if self.agent: payload['agent']=self.agent
             try:
-                response = self.daemon.request('POST','/v1/agent/turns',payload)
-                if response.get('ok') is not True:
-                    raise Refused('dispatch not acknowledged')
-                turn = identifier(response.get('turn_id'))
-                session = identifier(response.get('session_id'))
-                if current and session != current['session_id']:
-                    raise Refused('dispatch session mismatch')
-                self.store.update(job['id'],status='running',request_id=turn,session_id=session)
+                self._post(job)
                 result = self.public(self.store.job(job['id']))
                 self.store.finish_operation(key,result)
                 return result
@@ -1016,7 +1043,8 @@ class Controller:
                  'session_id':sid,'request_id':identifier(live[0]['request_id']) if live else None,
                  'token':'','status':STATE_MAP[live[0]['state']] if live else 'completed',
                  'started':now,'deadline':now+1800,'output':None,
-                 'last_error':'attached session; original permission token is not owned by gateway','prompt_hash':None}
+                 'last_error':'attached session; original permission token is not owned by gateway','prompt_hash':None,
+                 'message_id':None,'prompt':None}
             op='attach-'+job['id']
             self.store.reserve(op,hashlib.sha256(op.encode()).hexdigest(),job,True)
             reply=self.public(job)
@@ -1048,7 +1076,7 @@ class Controller:
         while not self.stopped.wait(2):
             with self.lock:
                 for job in self.store.jobs():
-                    if job['status'] not in ACTIVE or (job['status'] in {'dispatching','unresolved'} and not job['request_id']): continue
+                    if job['status'] not in ACTIVE or (job['status'] in {'dispatching','unresolved'} and not job['request_id'] and not job.get('message_id')): continue
                     try:
                         if time.time()>=job['deadline']: self.cancel(job['id'])
                         else: self.refresh(job['id'])
