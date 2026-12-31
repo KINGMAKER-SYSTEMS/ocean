@@ -154,10 +154,15 @@ impl ModelHandle {
     /// assistant's text. Best-effort — returns `None` on any error, timeout, or
     /// missing credential, so a downed worker never breaks the council.
     pub async fn ask(&self, system: &str, user: &str) -> Option<String> {
-        self.ask_counted(system, user).await.map(|asked| asked.text)
+        self.ask_counted(system, user)
+            .await
+            .map(|asked| asked.text)
+            .filter(|text| !text.is_empty())
     }
 
-    /// [`ask`](Self::ask) that also returns the usage the provider reported.
+    /// [`ask`](Self::ask) that also returns the usage the provider reported. An
+    /// answer without text comes back as `Some` with empty `text` only when the
+    /// provider reported usage for it, so the caller can count the call.
     pub async fn ask_counted(&self, system: &str, user: &str) -> Option<Asked> {
         if self.api_key.is_none() {
             tracing::warn!(alias = %self.alias, "no credential for model; skipping agent");
@@ -177,7 +182,11 @@ impl ModelHandle {
                 let text = text.trim().to_string();
                 if text.is_empty() {
                     tracing::warn!(alias = %self.alias, "agent answered without text");
-                    None
+                    // The provider billed the call; keep its usage, empty text.
+                    reported.map(|reported| Asked {
+                        text,
+                        reported: Some(reported),
+                    })
                 } else {
                     Some(Asked { text, reported })
                 }
