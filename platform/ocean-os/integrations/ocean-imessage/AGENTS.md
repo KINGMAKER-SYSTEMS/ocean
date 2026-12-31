@@ -53,7 +53,8 @@ sh -n integrations/ocean-imessage/scripts/install-ocean-imessage
 - `Sources/OceanIMessage/Bridge.swift` — roster, admission, state ledger, Messages reader, roster-bound sender.
 - `Sources/OceanIMessage/AttributedBody.swift` — narrow text extractor for the `attributedBody` column.
 - `Sources/OceanIMessage/Config.swift` — operator config parsing, daemon URL policy, live roster reload.
-- `Sources/OceanIMessage/Daemon.swift` — turn prompt, stream line and SSE readers, final-answer assembly, daemon client and turn cancellation.
+- `Sources/OceanIMessage/Daemon.swift` — turn prompt, stream line and SSE readers, final-answer assembly, daemon client (a turn goes again once with the same `message_id` when its acknowledgement is lost) and turn cancellation.
+- `Sources/OceanIMessage/TurnMessageID.swift` — the `message_id` of a turn, derived from the iMessage guid.
 - `Sources/OceanIMessage/Reply.swift` — reply sanitizing and bubble splitting.
 - `Sources/OceanIMessage/OceanIMessageMain.swift` — CLI and the concurrent run loop.
 - `Tests/` — roster, admission, ledger, reader, sender, reply, protocol, and config safety tests; `DaemonClientTests.swift` drives the daemon client against a stand-in daemon.
