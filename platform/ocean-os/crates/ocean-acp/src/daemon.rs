@@ -367,6 +367,15 @@ impl DaemonClient {
             .context("decode AgentTurnResponse")
     }
 
+    /// Whether `err` from [`Self::submit_turn`] lost the exchange with the daemon (reset,
+    /// timeout, no answer), so that the daemon may or may not have taken the prompt. A
+    /// refusal with an answer from the daemon is not one.
+    pub fn is_transport_error(err: &anyhow::Error) -> bool {
+        err.chain()
+            .filter_map(|cause| cause.downcast_ref::<reqwest::Error>())
+            .any(|e| !e.is_status() && !e.is_decode() && !e.is_builder() && !e.is_redirect())
+    }
+
     /// Open the daemon's agent event stream, for one daemon session or, before its
     /// id is known, for all of them; then filter by `session_id` downstream.
     ///
