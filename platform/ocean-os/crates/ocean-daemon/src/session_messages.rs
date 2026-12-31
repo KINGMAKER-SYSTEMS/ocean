@@ -612,6 +612,9 @@ pub(crate) struct SessionMessages {
     unsaved: Mutex<HashMap<AgentTurnId, Outcome>>,
     /// Sessions whose own turn a restart cut off and that go on with it first.
     interrupted_sessions: Mutex<HashSet<SessionId>>,
+    /// Chats a person is taking a turn back from, while the undo waits for the chat
+    /// and runs. No queued message of them starts before the undo is over.
+    undo_pending: Mutex<HashSet<SessionId>>,
     /// Messages that have been asked to stop and whose turns do not know yet.
     stopping: Mutex<Vec<AgentTurnId>>,
     /// What clients were told last about the chats that wait for a provider.
@@ -634,6 +637,20 @@ pub(crate) struct SessionMessages {
     shutdown: CancellationToken,
 }
 
+/// Keeps the queued messages of a chat from starting while a person's undo of it is
+/// pending. Dropping it lets the dispatcher look again.
+pub(crate) struct PendingUndo {
+    messages: Arc<SessionMessages>,
+    session: SessionId,
+}
+
+impl Drop for PendingUndo {
+    fn drop(&mut self) {
+        lock(&self.messages.undo_pending).remove(&self.session);
+        self.messages.news.notify_one();
+    }
+}
+
 impl SessionMessages {
     fn new(
         store: SessionMessageStore,
@@ -654,6 +671,7 @@ impl SessionMessages {
             unfinished: Mutex::default(),
             unsaved: Mutex::default(),
             interrupted_sessions: Mutex::default(),
+            undo_pending: Mutex::default(),
             stopping: Mutex::default(),
             told: Mutex::default(),
             waited_before: Mutex::default(),
@@ -928,6 +946,22 @@ impl SessionMessages {
     pub(crate) fn continued(&self, session_id: SessionId) {
         lock(&self.interrupted_sessions).remove(&session_id);
         self.news.notify_one();
+    }
+
+    /// A person's undo of `session` is pending: it waits for the chat, then runs.
+    /// While the marker lives, the dispatcher starts no queued message of the chat,
+    /// which would run on what the person takes back.
+    pub(crate) fn undo_pending(self: &Arc<Self>, session: SessionId) -> PendingUndo {
+        lock(&self.undo_pending).insert(session);
+        PendingUndo {
+            messages: Arc::clone(self),
+            session,
+        }
+    }
+
+    /// Whether a person's undo of the chat is pending, before its next queued message.
+    pub(crate) fn is_undo_pending(&self, session: SessionId) -> bool {
+        lock(&self.undo_pending).contains(&session)
     }
 
     /// Whether all that is known about a message is in its row.
