@@ -15460,6 +15460,7 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/room_local_only.rs"),
             include_str!("../../ocean-store/src/room_mail_drafts.rs"),
             include_str!("../../ocean-store/src/room_message_ids.rs"),
+            include_str!("../../ocean-store/src/room_metrics.rs"),
             include_str!("../../ocean-store/src/room_profile.rs"),
             include_str!("../../ocean-store/src/room_resources.rs"),
             include_str!("../../ocean-store/src/room_retirement.rs"),
