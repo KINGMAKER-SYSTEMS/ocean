@@ -1,6 +1,6 @@
 use leptos::prelude::*;
 
-use super::domain::{short_id, ObservatoryState, TruthProvenance};
+use super::domain::{short_id, ExecutionState, ObservatoryState, TruthProvenance};
 
 #[component]
 pub fn ExecutionInspector(
@@ -19,6 +19,7 @@ pub fn ExecutionInspector(
                     let Some(node) = current.nodes.get(&execution_id).cloned() else {
                         return ().into_any();
                     };
+                    let topology = topology(&current, &node);
                     let session_id = node.session_id.clone();
                     let transcript_session = session_id.clone();
                     view! {
@@ -72,6 +73,28 @@ pub fn ExecutionInspector(
                                 }.into_any()
                             }}
                         </section>
+                        <section class="ocean-floor__activity">
+                            <h3>"Topology"</h3>
+                            <ul>
+                                <li>
+                                    <span>"Parent"</span>
+                                    {match topology.parent {
+                                        Some(link) => topology_link(link, selected).into_any(),
+                                        None => view! { <span>"none"</span> }.into_any(),
+                                    }}
+                                </li>
+                                {if topology.children.is_empty() {
+                                    view! { <li><span>"Children"</span><span>"none"</span></li> }.into_any()
+                                } else {
+                                    topology.children.into_iter().map(|link| view! {
+                                        <li>
+                                            <span>"Child"</span>
+                                            {topology_link(link, selected)}
+                                        </li>
+                                    }).collect_view().into_any()
+                                }}
+                            </ul>
+                        </section>
                         <button
                             class="ocean-floor__transcript-link"
                             type="button"
@@ -83,6 +106,89 @@ pub fn ExecutionInspector(
                 }}
             </aside>
         </Show>
+    }
+}
+
+/// One related execution in the Topology section. `navigable` is false when the
+/// execution is not in `state.nodes` (evicted or never projected).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TopologyLink {
+    execution_id: String,
+    label: String,
+    navigable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Topology {
+    parent: Option<TopologyLink>,
+    children: Vec<TopologyLink>,
+}
+
+fn topology_link_for(current: &ObservatoryState, execution_id: &str) -> TopologyLink {
+    match current.nodes.get(execution_id) {
+        Some(related) => TopologyLink {
+            execution_id: execution_id.to_string(),
+            label: related.label(),
+            navigable: true,
+        },
+        None => TopologyLink {
+            execution_id: execution_id.to_string(),
+            label: short_id(execution_id),
+            navigable: false,
+        },
+    }
+}
+
+/// Parent and children of `node`. The parent comes from the node, or from an
+/// edge naming it as child when the node carries none; children are the
+/// distinct children of edges whose parent is this execution, ordered by id.
+fn topology(current: &ObservatoryState, node: &ExecutionState) -> Topology {
+    let parent_id = node
+        .parent_execution_id
+        .clone()
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            current
+                .edges
+                .values()
+                .find(|edge| edge.child_execution_id == node.execution_id)
+                .map(|edge| edge.parent_execution_id.clone())
+                .filter(|id| !id.is_empty())
+        });
+    let mut child_ids: Vec<&str> = current
+        .edges
+        .values()
+        .filter(|edge| {
+            edge.parent_execution_id == node.execution_id
+                && !edge.child_execution_id.is_empty()
+                && edge.child_execution_id != node.execution_id
+        })
+        .map(|edge| edge.child_execution_id.as_str())
+        .collect();
+    child_ids.sort_unstable();
+    child_ids.dedup();
+    Topology {
+        parent: parent_id.map(|id| topology_link_for(current, &id)),
+        children: child_ids
+            .into_iter()
+            .map(|id| topology_link_for(current, id))
+            .collect(),
+    }
+}
+
+fn topology_link(link: TopologyLink, selected: RwSignal<Option<String>>) -> impl IntoView {
+    if link.navigable {
+        let target = link.execution_id;
+        view! {
+            <button
+                class="ocean-floor__transcript-link"
+                type="button"
+                on:click=move |_| selected.set(Some(target.clone()))
+            >{link.label}</button>
+        }
+        .into_any()
+    } else {
+        view! { <span>{link.label}</span> }.into_any()
     }
 }
 
@@ -133,11 +239,89 @@ mod tests {
             permission_waiting: false,
             permission_reason: None,
             model_alias: None,
+            model_rerouted_to: None,
             floor_slot: 0,
             started_at: "2026-07-17T00:00:00Z".into(),
             last_cursor: 1,
             duration_millis,
         }
+    }
+
+    fn edge(parent: &str, child: &str) -> crate::observatory::domain::SnapshotEdge {
+        crate::observatory::domain::SnapshotEdge {
+            edge_id: format!("{parent}>{child}"),
+            parent_execution_id: parent.into(),
+            child_execution_id: child.into(),
+            ..Default::default()
+        }
+    }
+
+    fn state_with(ids: &[&str], edges: &[(&str, &str)]) -> ObservatoryState {
+        let mut state = ObservatoryState::default();
+        for id in ids {
+            let mut n = node(ExecutionPhase::Running, None);
+            n.execution_id = (*id).into();
+            state.nodes.insert((*id).into(), n);
+        }
+        for (p, c) in edges {
+            let e = edge(p, c);
+            state.edges.insert(e.edge_id.clone(), e);
+        }
+        state
+    }
+
+    #[test]
+    fn topology_links_parent_and_children_present_in_nodes() {
+        let state = state_with(
+            &["parent", "child-b", "child-a"],
+            &[("parent", "child-b"), ("parent", "child-a")],
+        );
+        let mut child = state.nodes["child-a"].clone();
+        child.parent_execution_id = Some("parent".into());
+        let up = topology(&state, &child);
+        let parent = up.parent.expect("parent link");
+        assert_eq!(parent.execution_id, "parent");
+        assert!(parent.navigable);
+        assert!(up.children.is_empty());
+
+        let down = topology(&state, &state.nodes["parent"]);
+        assert!(down.parent.is_none());
+        let ids: Vec<_> = down
+            .children
+            .iter()
+            .map(|c| c.execution_id.as_str())
+            .collect();
+        assert_eq!(ids, ["child-a", "child-b"]);
+        assert!(down.children.iter().all(|c| c.navigable));
+    }
+
+    #[test]
+    fn topology_shows_missing_relatives_by_short_id_without_link() {
+        let state = state_with(
+            &["mid"],
+            &[
+                ("a-very-long-evicted-parent", "mid"),
+                ("mid", "a-very-long-evicted-child"),
+            ],
+        );
+        let t = topology(&state, &state.nodes["mid"]);
+        let parent = t.parent.expect("parent from edge");
+        assert!(!parent.navigable);
+        assert_eq!(parent.label, "a-very-lon");
+        assert_eq!(t.children.len(), 1);
+        assert!(!t.children[0].navigable);
+        assert_eq!(t.children[0].label, "a-very-lon");
+    }
+
+    #[test]
+    fn topology_ignores_unrelated_edges_and_duplicates() {
+        let state = state_with(&["x", "y", "z"], &[("y", "z")]);
+        assert_eq!(topology(&state, &state.nodes["x"]), Topology::default());
+        let mut dup = edge("y", "z");
+        dup.edge_id = "other".into();
+        let mut state = state;
+        state.edges.insert(dup.edge_id.clone(), dup);
+        assert_eq!(topology(&state, &state.nodes["y"]).children.len(), 1);
     }
 
     #[test]

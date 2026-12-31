@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use leptos::prelude::*;
 
+use super::activity_pills::{activity_pills, ActivityPill};
 use super::domain::{short_id, ExecutionPhase, ExecutionState, ObservatoryState};
 
 /// Most rows the list shows; executions past it collapse into one aggregate row.
@@ -16,7 +17,10 @@ pub struct SemanticRow {
     /// Nesting depth under the root execution; roots are 0.
     pub depth: usize,
     pub label: String,
+    /// Phase text under the label; empty once pills describe the activity.
     pub detail: String,
+    /// In-flight activity pills (reducer contract §5.3); empty on terminal rows.
+    pub pills: Vec<ActivityPill>,
     pub phase: ExecutionPhase,
 }
 
@@ -146,6 +150,7 @@ pub fn build_semantic_layout(
                 depth,
                 label: node.label(),
                 detail: node_detail(node),
+                pills: activity_pills(node),
                 phase: node.phase,
             };
             if completed {
@@ -158,13 +163,10 @@ pub fn build_semantic_layout(
     layout
 }
 
+/// Phase text for the row. A running row that shows activity pills carries
+/// only the phase; the pills name the tools, the permission wait and any
+/// model reroute, so the text does not repeat the first of them.
 fn node_detail(node: &ExecutionState) -> String {
-    if node.permission_waiting {
-        return "permission waiting".into();
-    }
-    if let Some(tool) = node.tools.values().next() {
-        return format!("using {}", tool.tool_name);
-    }
     match node.phase {
         ExecutionPhase::Admitted => "admitted".into(),
         ExecutionPhase::Running => "running".into(),
@@ -179,6 +181,8 @@ fn row_view(row: SemanticRow, selected: RwSignal<Option<String>>) -> impl IntoVi
     let execution_id = row.execution_id.clone();
     let selected_id = row.execution_id;
     let phase = row.phase;
+    let detail = row.detail;
+    let pills: Vec<String> = row.pills.iter().map(ActivityPill::label).collect();
     view! {
         <li style=format!("--ocean-floor-depth: {}", row.depth)>
             <button
@@ -190,7 +194,13 @@ fn row_view(row: SemanticRow, selected: RwSignal<Option<String>>) -> impl IntoVi
                 <span class=format!("ocean-floor__lamp is-{}", phase.label().replace(' ', "-")) aria-hidden="true"></span>
                 <span class="ocean-floor__execution-copy">
                     <strong>{row.label}</strong>
-                    <span>{row.detail}</span>
+                    <span>{detail}</span>
+                </span>
+                <span class="ocean-floor__activity-pills">
+                    {pills
+                        .into_iter()
+                        .map(|pill| view! { <span class="ocean-floor__pill">{pill}</span> })
+                        .collect_view()}
                 </span>
                 <span class="ocean-floor__phase-label">{phase.label()}</span>
             </button>
@@ -200,12 +210,17 @@ fn row_view(row: SemanticRow, selected: RwSignal<Option<String>>) -> impl IntoVi
 
 fn row_key(row: &SemanticRow) -> String {
     format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         row.execution_id,
         row.depth,
         row.phase.label(),
         row.label,
-        row.detail
+        row.detail,
+        row.pills
+            .iter()
+            .map(ActivityPill::label)
+            .collect::<Vec<_>>()
+            .join(",")
     )
 }
 
@@ -274,7 +289,7 @@ pub fn SemanticExecutionList(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observatory::domain::TruthProvenance;
+    use crate::observatory::domain::{ActivityState, TruthProvenance};
 
     fn exec(
         id: &str,
@@ -295,6 +310,7 @@ mod tests {
             permission_waiting: false,
             permission_reason: None,
             model_alias: None,
+            model_rerouted_to: None,
             floor_slot: 0,
             started_at: started.into(),
             last_cursor: 1,
@@ -380,6 +396,65 @@ mod tests {
             ids(&layout.active),
             [("new", 0), ("old", 0), ("old-run", 1), ("old-done", 1)]
         );
+    }
+
+    fn pills(rows: &[SemanticRow], id: &str) -> Vec<String> {
+        rows.iter()
+            .filter(|row| row.execution_id == id)
+            .flat_map(|row| row.pills.iter().map(ActivityPill::label))
+            .collect()
+    }
+
+    #[test]
+    fn running_rows_carry_activity_pills_and_finished_rows_none() {
+        let mut nodes = map(vec![
+            exec(
+                "busy",
+                None,
+                ExecutionPhase::Running,
+                "2026-07-17T00:00:00Z",
+            ),
+            exec(
+                "done",
+                None,
+                ExecutionPhase::Finished,
+                "2026-07-17T00:01:00Z",
+            ),
+        ]);
+        let busy = nodes.get_mut("busy").expect("busy row");
+        busy.tools.insert(
+            "call-1".into(),
+            ActivityState {
+                tool_name: "bash".into(),
+                started_cursor: 1,
+            },
+        );
+        busy.tools.insert(
+            "call-2".into(),
+            ActivityState {
+                tool_name: "read".into(),
+                started_cursor: 2,
+            },
+        );
+        busy.permission_waiting = true;
+        let done = nodes.get_mut("done").expect("done row");
+        done.tools.insert(
+            "call-1".into(),
+            ActivityState {
+                tool_name: "bash".into(),
+                started_cursor: 1,
+            },
+        );
+        done.permission_waiting = true;
+        done.model_rerouted_to = Some("glm-5.4".into());
+        let layout = build_semantic_layout(&nodes, VISIBLE_ROW_CAP);
+        assert_eq!(
+            pills(&layout.active, "busy"),
+            ["🔧 bash", "🔧 read", "⚠️ permission"]
+        );
+        assert_eq!(layout.active[0].detail, "running");
+        assert!(pills(&layout.completed, "done").is_empty());
+        assert_eq!(layout.completed[0].detail, "execution complete");
     }
 
     #[test]
