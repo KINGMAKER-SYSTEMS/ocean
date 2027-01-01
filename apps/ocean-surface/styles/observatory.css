@@ -838,11 +838,59 @@
   }
 }
 
+/* Forced colors (reducer contract §9.4): the scene gives way to the semantic
+   list, meaning travels as text and borders instead of color tints, and the
+   selected execution row takes the system Highlight pair. */
 @media (forced-colors: active) {
   .ocean-floor__canvas,
   .ocean-floor__proxies,
   .ocean-floor__scene-tools {
     display: none;
+  }
+
+  .ocean-floor__attention-item {
+    background: Canvas;
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+
+  .ocean-floor__priority-shape {
+    forced-colors-adjust: none;
+  }
+
+  .ocean-floor__attention-item.is-critical::before {
+    content: "Critical";
+  }
+
+  .ocean-floor__attention-item.is-high::before {
+    content: "High";
+  }
+
+  .ocean-floor__attention-item.is-medium::before {
+    content: "Medium";
+  }
+
+  .ocean-floor__attention-item.is-low::before {
+    content: "Low";
+  }
+
+  .ocean-floor__attention-item.is-info::before {
+    content: "Info";
+  }
+
+  .ocean-floor__phase,
+  .ocean-floor__phase-label {
+    background: Canvas;
+    border: 1px solid CanvasText;
+  }
+
+  .ocean-floor__execution-row.is-selected {
+    color: HighlightText;
+    background: Highlight;
+  }
+
+  .ocean-floor__execution-row.is-selected * {
+    color: HighlightText;
   }
 }
 
