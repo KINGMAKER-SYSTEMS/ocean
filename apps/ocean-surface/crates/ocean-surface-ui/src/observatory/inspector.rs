@@ -10,7 +10,16 @@ pub fn ExecutionInspector(
 ) -> impl IntoView {
     view! {
         <Show when=move || selected.get().is_some()>
-            <aside class="ocean-floor__inspector" aria-label="Selected execution inspector">
+            <aside
+                class="ocean-floor__inspector"
+                aria-label="Selected execution inspector"
+                on:keydown=move |event| {
+                    if closes_inspector(&event.key()) {
+                        event.stop_propagation();
+                        selected.set(None);
+                    }
+                }
+            >
                 {move || {
                     let Some(execution_id) = selected.get() else {
                         return ().into_any();
@@ -61,7 +70,7 @@ pub fn ExecutionInspector(
                                 view! { <p>"No tools in flight."</p> }.into_any()
                             } else {
                                 view! {
-                                    <ul>
+                                    <ul role="list" aria-label="Current activity">
                                         {node.tools.values().map(|activity| view! {
                                             <li>
                                                 <span class="ocean-floor__activity-dot"></span>
@@ -75,7 +84,7 @@ pub fn ExecutionInspector(
                         </section>
                         <section class="ocean-floor__activity">
                             <h3>"Topology"</h3>
-                            <ul>
+                            <ul role="list" aria-label="Topology">
                                 <li>
                                     <span>"Parent"</span>
                                     {match topology.parent {
@@ -107,6 +116,11 @@ pub fn ExecutionInspector(
             </aside>
         </Show>
     }
+}
+
+/// Reducer contract §9.1: Escape inside the inspector closes it like the close button.
+fn closes_inspector(key: &str) -> bool {
+    key == "Escape"
 }
 
 /// One related execution in the Topology section. `navigable` is false when the
@@ -268,6 +282,23 @@ mod tests {
             state.edges.insert(e.edge_id.clone(), e);
         }
         state
+    }
+
+    #[test]
+    fn only_escape_closes_the_inspector() {
+        assert!(closes_inspector("Escape"));
+        assert!(!closes_inspector("Enter"));
+        assert!(!closes_inspector("Tab"));
+        assert!(!closes_inspector("escape"));
+    }
+
+    #[test]
+    fn inspector_section_lists_carry_role_and_accessible_name() {
+        let source = include_str!("inspector.rs");
+        for name in ["Current activity", "Topology"] {
+            let needle = format!("<ul role=\"list\" aria-label=\"{name}\">");
+            assert!(source.contains(&needle), "missing labelled list: {name}");
+        }
     }
 
     #[test]
