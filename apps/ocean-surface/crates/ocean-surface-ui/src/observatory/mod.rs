@@ -129,7 +129,7 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 <strong>"Needs attention"</strong>
                 <div class="ocean-floor__attention-items">
                     <Show
-                        when=move || !shelf.with(AttentionShelf::is_empty)
+                        when=move || shelf.with(shelf_body) == ShelfBody::EmptyRow
                         fallback=move || view! {
                             <For
                                 each=move || shelf.with(|shelf| shelf.visible.clone())
@@ -257,6 +257,25 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
     }
 }
 
+/// Which body the attention shelf shows (reducer contract §4.3/§7.1): the
+/// empty-state row, or the at most ten visible items with their dismiss
+/// controls and `+N more` aggregate. The `<Show>` in [`OceanFloor`] renders
+/// [`ShelfBody::EmptyRow`] as its children and the item list as its fallback,
+/// so the empty row appears only when no item needs attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShelfBody {
+    EmptyRow,
+    Items,
+}
+
+fn shelf_body(shelf: &AttentionShelf) -> ShelfBody {
+    if shelf.is_empty() {
+        ShelfBody::EmptyRow
+    } else {
+        ShelfBody::Items
+    }
+}
+
 fn initial_floor_zoom() -> f64 {
     let width = web_sys::window()
         .and_then(|window| window.inner_width().ok())
@@ -298,8 +317,42 @@ fn forced_colors_active() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::domain::{ExecutionPhase, ExecutionState, ObservatoryState, TruthProvenance};
+    use super::domain::{
+        AttentionItem, AttentionPriority, ExecutionPhase, ExecutionState, ObservatoryState,
+        TruthProvenance,
+    };
     use super::next_zoom;
+    use super::shelf::attention_shelf;
+    use super::{shelf_body, ShelfBody};
+
+    fn attention_item(id: &str) -> AttentionItem {
+        AttentionItem {
+            execution_id: id.into(),
+            priority: AttentionPriority::High,
+            reason: "permission_waiting".into(),
+            occurred_at: "2026-12-31T00:00:00Z".into(),
+            dismissed: false,
+            interrupted: false,
+        }
+    }
+
+    #[test]
+    fn attention_items_list_instead_of_the_empty_row() {
+        let shelf = attention_shelf(&[attention_item("exec-1")]);
+        assert_eq!(shelf_body(&shelf), ShelfBody::Items);
+    }
+
+    #[test]
+    fn an_empty_shelf_shows_the_empty_row() {
+        assert_eq!(shelf_body(&attention_shelf(&[])), ShelfBody::EmptyRow);
+    }
+
+    #[test]
+    fn dismissing_the_only_item_returns_the_empty_row() {
+        let mut only = attention_item("exec-1");
+        only.dismissed = true;
+        assert_eq!(shelf_body(&attention_shelf(&[only])), ShelfBody::EmptyRow);
+    }
 
     #[test]
     fn active_counts_are_truthful_and_terminal_aware() {
