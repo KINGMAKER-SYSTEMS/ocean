@@ -2,6 +2,8 @@ use leptos::prelude::*;
 
 use super::domain::{short_id, ExecutionState, ObservatoryState, TruthProvenance};
 
+mod model;
+
 #[component]
 pub fn ExecutionInspector(
     state: RwSignal<ObservatoryState>,
@@ -55,7 +57,7 @@ pub fn ExecutionInspector(
                             <div><dt>"Root"</dt><dd>{short_id(&node.root_execution_id)}</dd></div>
                             <div><dt>"Session"</dt><dd>{if session_id.is_empty() { "not projected".into() } else { short_id(&session_id) }}</dd></div>
                             <div><dt>"Cursor"</dt><dd>{node.last_cursor}</dd></div>
-                            <div><dt>"Model"</dt><dd>{node.model_alias.clone().unwrap_or_else(|| "not projected".into())}</dd></div>
+                            <div><dt>"Model"</dt><dd>{model::model_label(&node)}</dd></div>
                             <div><dt>"Duration"</dt><dd>{duration_label(&node)}</dd></div>
                         </dl>
                         <Show when=move || node.permission_waiting>
@@ -378,13 +380,9 @@ mod tests {
     }
 
     #[test]
-    fn format_duration_renders_milliseconds_below_one_second() {
+    fn format_duration_renders_milliseconds_below_one_second_and_seconds_above() {
         assert_eq!(format_duration(0), "0 ms");
         assert_eq!(format_duration(999), "999 ms");
-    }
-
-    #[test]
-    fn format_duration_renders_seconds_at_or_above_one_second() {
         assert_eq!(format_duration(1_000), "1.0 s");
         assert_eq!(format_duration(1_049), "1.0 s");
         // {:.1} rounds the exact 1.25 half-to-even, so it renders as "1.2 s".
