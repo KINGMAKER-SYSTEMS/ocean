@@ -4253,6 +4253,10 @@ mod tests {
                 "Time to answer a question",
                 format!("{} h", questions::ANSWER_TIME.as_secs() / 3_600),
             ),
+            (
+                "Time for a note to be read",
+                format!("{} days", ocean_store::session_messages::NOTE_DAYS),
+            ),
         ];
         assert_eq!(documented, limits);
 
