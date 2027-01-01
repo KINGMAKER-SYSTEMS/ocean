@@ -304,7 +304,7 @@ pub fn FloorScene(
                     )
                 }
             >
-                <canvas node_ref=canvas_ref class="ocean-floor__canvas" aria-hidden="true" tabindex="-1"></canvas>
+                <canvas node_ref=canvas_ref class="ocean-floor__canvas" role="presentation" aria-hidden="true" tabindex="-1"></canvas>
                 <div class="ocean-floor__proxies" aria-label="Reactive execution cubicles">
                     <For
                         each=move || layout.get().stations
@@ -830,7 +830,7 @@ fn draw_station(
 ) {
     let x = station.screen_x;
     let y = station.screen_y;
-    let reduced_motion = prefers_reduced_motion();
+    let reduced_motion = motion_frozen(integrity, prefers_reduced_motion());
     let seed = (station.slot as f64) * 137.0;
     let faded = node.phase == ExecutionPhase::Canceled;
     if faded {
@@ -838,11 +838,7 @@ fn draw_station(
     }
 
     if node.permission_waiting {
-        let pulse = if reduced_motion || ((timestamp / 400.0) as i32) & 1 == 0 {
-            1.0
-        } else {
-            0.56
-        };
+        let pulse = permission_pulse(timestamp, reduced_motion);
         context.set_global_alpha(if faded { pulse * 0.5 } else { pulse });
         outline_diamond(context, x, y - 8.0, 72.0, 37.0, 5.0, &palette.amber);
         outline_diamond(context, x, y - 8.0, 64.0, 33.0, 2.0, &palette.red);
@@ -959,11 +955,11 @@ fn draw_console(
     } else {
         &palette.screen_off
     };
-    let glow = if node.phase == ExecutionPhase::Running && !reduced_motion {
-        0.66 + ((timestamp / 600.0).sin().abs() * 0.34)
-    } else {
-        1.0
-    };
+    let glow = console_glow(
+        node.phase == ExecutionPhase::Running,
+        timestamp,
+        reduced_motion,
+    );
     context.set_global_alpha(glow);
     context.set_fill_style_str(screen_color);
     context.fill_rect(x - 16.0, y - 25.0, 32.0, 14.0);
@@ -972,11 +968,7 @@ fn draw_console(
         // Scrolling terminal lines while the recorded running state holds.
         // The motion communicates "the screen is alive", not fake progress:
         // line lengths derive from a stable per-station seed.
-        let scroll = if reduced_motion {
-            0.0
-        } else {
-            ((timestamp + seed) / 240.0) % 5.0
-        };
+        let scroll = console_scroll(timestamp, seed, reduced_motion);
         context.set_fill_style_str(&palette.packet);
         for line in 0..4 {
             let line_y = y - 24.0 + f64::from(line) * 4.0 + scroll;
@@ -987,7 +979,7 @@ fn draw_console(
             context.fill_rect(x - 12.0, line_y, width, 2.0);
         }
         // Blinking caret.
-        if reduced_motion || ((timestamp / 450.0) as i32) & 1 == 0 {
+        if caret_visible(timestamp, reduced_motion) {
             context.set_fill_style_str(&palette.screen_on);
             context.fill_rect(x + 8.0, y - 15.0, 3.0, 2.0);
         }
@@ -1054,16 +1046,8 @@ fn draw_actor(
     let offset_x = if running { 2.0 } else { 0.0 };
     // Recorded running phase drives a typing posture: a subtle body bob and
     // alternating hands on the keyboard. No pacing or progress is invented.
-    let typing_frame = if running && !reduced_motion {
-        (((timestamp + seed * 90.0) / 150.0) as i32) & 1
-    } else {
-        0
-    };
-    let bob = if running && !reduced_motion && typing_frame == 1 {
-        1.0
-    } else {
-        0.0
-    };
+    let typing_frame = typing_frame(running, timestamp, seed, reduced_motion);
+    let bob = actor_bob(typing_frame);
     let offset_y = if slumped { 5.0 } else { bob };
 
     // Boots and seated legs.
@@ -1082,8 +1066,7 @@ fn draw_actor(
     context.fill_rect(x - 9.0 + offset_x, y - 30.0 + offset_y, 18.0, 5.0);
     context.set_fill_style_str(&palette.skin);
     context.fill_rect(x - 7.0 + offset_x, y - 27.0 + offset_y, 14.0, 10.0);
-    let blink =
-        !reduced_motion && !slumped && (((timestamp / 110.0 + seed) as i32).rem_euclid(41)) < 2;
+    let blink = blink_closed(slumped, timestamp, seed, reduced_motion);
     context.set_fill_style_str(&palette.ink);
     if blink {
         context.fill_rect(x - 4.0 + offset_x, y - 23.0 + offset_y, 2.0, 1.0);
@@ -1095,11 +1078,7 @@ fn draw_actor(
 
     if node.permission_waiting {
         // Raised waving hand while the recorded permission wait holds.
-        let wave = if reduced_motion {
-            0.0
-        } else {
-            ((timestamp / 180.0).sin() * 2.0).round()
-        };
+        let wave = hand_wave(timestamp, reduced_motion);
         context.set_fill_style_str(&palette.outfit);
         context.fill_rect(x + 9.0, y - 31.0, 5.0, 16.0);
         context.set_fill_style_str(&palette.skin);
@@ -1177,11 +1156,7 @@ fn draw_tool_ports(
         context.fill_rect(port_x - 8.0, port_y - 13.0, 16.0, 12.0);
         context.set_fill_style_str(&palette.metal);
         context.fill_rect(port_x - 6.0, port_y - 11.0, 12.0, 8.0);
-        let frame = if reduced_motion {
-            index as i32 % 4
-        } else {
-            ((timestamp / 125.0) as i32 + index as i32) % 4
-        };
+        let frame = tool_port_frame(index, timestamp, reduced_motion);
         context.set_fill_style_str(&palette.screen_on);
         match frame {
             0 => context.fill_rect(port_x - 1.0, port_y - 10.0, 3.0, 3.0),
@@ -1285,6 +1260,78 @@ fn outline_diamond(
     context.stroke();
 }
 
+/// Operational motion stops when the floor is veiled (gap, stale or otherwise
+/// uncertain state) as well as under the reduced-motion preference: animation
+/// must not suggest progress the data cannot back (reducer contract §10.1).
+fn motion_frozen(integrity: IntegrityState, prefers_reduced_motion: bool) -> bool {
+    prefers_reduced_motion || integrity.veils_floor()
+}
+
+/// Opacity of the permission-wait halo.
+fn permission_pulse(timestamp: f64, frozen: bool) -> f64 {
+    if frozen || ((timestamp / 400.0) as i32) & 1 == 0 {
+        1.0
+    } else {
+        0.56
+    }
+}
+
+fn console_glow(running: bool, timestamp: f64, frozen: bool) -> f64 {
+    if running && !frozen {
+        0.66 + ((timestamp / 600.0).sin().abs() * 0.34)
+    } else {
+        1.0
+    }
+}
+
+fn console_scroll(timestamp: f64, seed: f64, frozen: bool) -> f64 {
+    if frozen {
+        0.0
+    } else {
+        ((timestamp + seed) / 240.0) % 5.0
+    }
+}
+
+fn caret_visible(timestamp: f64, frozen: bool) -> bool {
+    frozen || ((timestamp / 450.0) as i32) & 1 == 0
+}
+
+fn typing_frame(running: bool, timestamp: f64, seed: f64, frozen: bool) -> i32 {
+    if running && !frozen {
+        (((timestamp + seed * 90.0) / 150.0) as i32) & 1
+    } else {
+        0
+    }
+}
+
+fn actor_bob(typing_frame: i32) -> f64 {
+    if typing_frame == 1 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+fn blink_closed(slumped: bool, timestamp: f64, seed: f64, frozen: bool) -> bool {
+    !frozen && !slumped && (((timestamp / 110.0 + seed) as i32).rem_euclid(41)) < 2
+}
+
+fn hand_wave(timestamp: f64, frozen: bool) -> f64 {
+    if frozen {
+        0.0
+    } else {
+        ((timestamp / 180.0).sin() * 2.0).round()
+    }
+}
+
+fn tool_port_frame(index: usize, timestamp: f64, frozen: bool) -> i32 {
+    if frozen {
+        index as i32 % 4
+    } else {
+        ((timestamp / 125.0) as i32 + index as i32) % 4
+    }
+}
+
 fn prefers_reduced_motion() -> bool {
     web_sys::window()
         .and_then(|window| window.match_media("(prefers-reduced-motion: reduce)").ok())
@@ -1318,6 +1365,73 @@ mod tests {
             last_cursor: 1,
             duration_millis: None,
         }
+    }
+
+    /// Every time-dependent input a station draws with, sampled at `timestamp`.
+    fn station_motion(timestamp: f64, integrity: IntegrityState) -> Vec<f64> {
+        let frozen = motion_frozen(integrity, false);
+        let seed = 137.0;
+        let typing = typing_frame(true, timestamp, seed, frozen);
+        let mut samples = vec![
+            permission_pulse(timestamp, frozen),
+            console_glow(true, timestamp, frozen),
+            console_scroll(timestamp, seed, frozen),
+            f64::from(caret_visible(timestamp, frozen)),
+            f64::from(typing),
+            actor_bob(typing),
+            f64::from(blink_closed(false, timestamp, seed, frozen)),
+            hand_wave(timestamp, frozen),
+        ];
+        samples.extend((0..4).map(|index| f64::from(tool_port_frame(index, timestamp, frozen))));
+        samples
+    }
+
+    #[test]
+    fn motion_frozen_follows_veil_or_reduced_motion() {
+        use IntegrityState::*;
+        for integrity in [Live, Historical] {
+            assert!(!motion_frozen(integrity, false), "{integrity:?}");
+            assert!(motion_frozen(integrity, true), "{integrity:?}");
+        }
+        for integrity in [Gap, Stale, Disconnected, ReplayUnavailable, Unsupported] {
+            assert!(motion_frozen(integrity, false), "{integrity:?}");
+            assert!(motion_frozen(integrity, true), "{integrity:?}");
+        }
+    }
+
+    #[test]
+    fn station_motion_is_identical_across_timestamps_when_gap_or_stale() {
+        // Two timestamps chosen so every animated input differs when live.
+        let (early, late) = (1_000.0, 1_980.0);
+        assert_ne!(
+            station_motion(early, IntegrityState::Live),
+            station_motion(late, IntegrityState::Live)
+        );
+        assert_ne!(
+            station_motion(early, IntegrityState::Historical),
+            station_motion(late, IntegrityState::Historical)
+        );
+        for integrity in [IntegrityState::Gap, IntegrityState::Stale] {
+            assert_eq!(
+                station_motion(early, integrity),
+                station_motion(late, integrity),
+                "{integrity:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_motion_is_the_rest_pose() {
+        assert_eq!(
+            station_motion(1_000.0, IntegrityState::Gap),
+            vec![1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0]
+        );
+    }
+
+    #[test]
+    fn canvas_is_presentation_only() {
+        let source = include_str!("scene.rs");
+        assert!(source.contains("role=\"presentation\" aria-hidden=\"true\" tabindex=\"-1\""));
     }
 
     #[test]

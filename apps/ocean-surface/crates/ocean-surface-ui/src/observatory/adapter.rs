@@ -1,10 +1,14 @@
+use std::collections::VecDeque;
+
 use futures_util::StreamExt;
 use gloo_net::eventsource::futures::EventSource;
 use gloo_net::http::Request;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use super::domain::{EventEnvelope, IntegrityState, ObservatorySnapshot, ObservatoryState};
+use super::domain::{
+    parse_cursor, EventEnvelope, IntegrityState, ObservatorySnapshot, ObservatoryState,
+};
 use super::reducer::{apply, from_snapshot_preserving_slots};
 use super::replay::{
     apply_fetch_error, classify_http_error, finish_replay, fold_replay_page, replay_base,
@@ -45,6 +49,11 @@ pub struct ObservatoryClient {
     generation: RwSignal<u64>,
     /// Generation of the connect loop currently running, if any.
     running: RwSignal<Option<u64>>,
+    /// Live events received while a refresh snapshot is in flight. The daemon
+    /// builds the snapshot at a watermark W while the stream keeps delivering
+    /// W+1.., so the snapshot alone would move the cursor back to W and make
+    /// the reducer see a false gap. `reconcile_snapshot` folds these on top.
+    buffering: RwSignal<Option<VecDeque<EventEnvelope>>>,
 }
 
 impl ObservatoryClient {
@@ -55,6 +64,7 @@ impl ObservatoryClient {
             loading: RwSignal::new(true),
             generation: RwSignal::new(0),
             running: RwSignal::new(None),
+            buffering: RwSignal::new(None),
         }
     }
 
@@ -146,6 +156,25 @@ impl ObservatoryClient {
                 };
                 match serde_json::from_str::<EventEnvelope>(&data) {
                     Ok(event) => {
+                        if self
+                            .buffering
+                            .try_update(|buffer| {
+                                if let Some(events) = buffer {
+                                    // Bounded: the oldest go first, and the
+                                    // cursor left behind still fits the replay.
+                                    if events.len() >= MAX_BUFFERED_EVENTS {
+                                        events.pop_front();
+                                    }
+                                    events.push_back(event.clone());
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
                         self.state.update(|state| {
                             *state = apply(state.clone(), event);
                         });
@@ -282,6 +311,9 @@ impl ObservatoryClient {
 
     async fn fetch_snapshot(&self, base: &str) -> Result<(), FetchError> {
         self.loading.set(true);
+        // The stream keeps running while the snapshot is built and fetched:
+        // hold what it delivers until the snapshot lands.
+        self.buffering.set(Some(VecDeque::new()));
         let response = Request::get(&endpoint(base, "/v1/observatory/snapshot"))
             .send()
             .await
@@ -295,11 +327,16 @@ impl ObservatoryClient {
             .json::<ObservatorySnapshot>()
             .await
             .map_err(|error| FetchError::Invalid(format!("snapshot invalid: {error}")))?;
+        let buffered = self
+            .buffering
+            .try_update(|buffer| buffer.take())
+            .unwrap_or_default()
+            .unwrap_or_default();
         // Preserve the session-local slot registry across refreshes, resyncs,
         // and replay scrubbing so existing cubicles never move.
         let previous = self.state.get_untracked();
         self.state
-            .set(from_snapshot_preserving_slots(snapshot, &previous));
+            .set(reconcile_snapshot(snapshot, &previous, buffered));
         self.loading.set(false);
         Ok(())
     }
@@ -309,6 +346,18 @@ impl ObservatoryClient {
     /// mean history is unavailable while the daemon stays reachable.
     fn fail(&self, error: FetchError) {
         self.loading.set(false);
+        // Nothing will reconcile against a snapshot that never came: let the
+        // held events through instead of dropping them.
+        let buffered = self
+            .buffering
+            .try_update(|buffer| buffer.take())
+            .unwrap_or_default()
+            .unwrap_or_default();
+        for event in buffered {
+            self.state.update(|state| {
+                *state = apply(state.clone(), event);
+            });
+        }
         let mut disconnected = true;
         self.state.update(|state| {
             disconnected = apply_fetch_error(state, &error);
@@ -321,6 +370,34 @@ impl ObservatoryClient {
             ConnectionState::Replay
         });
     }
+}
+
+/// The most live events held during one snapshot fetch. The stream is not
+/// paused, so a daemon that is far ahead of the snapshot can deliver more;
+/// the oldest are dropped and the next event then reads as a real gap, which
+/// asks for the snapshot that resolves it.
+const MAX_BUFFERED_EVENTS: usize = 512;
+
+/// Reset to `snapshot` and fold `buffered` on top in cursor order, so a
+/// refresh never moves the floor back to the watermark nor drops the events
+/// the stream delivered while the snapshot was in flight (reducer contract
+/// §3.8). Events at or below the watermark are already in the snapshot and
+/// are dropped.
+pub fn reconcile_snapshot(
+    snapshot: ObservatorySnapshot,
+    previous: &ObservatoryState,
+    buffered: impl IntoIterator<Item = EventEnvelope>,
+) -> ObservatoryState {
+    let mut state = from_snapshot_preserving_slots(snapshot, previous);
+    let watermark = state.cursor;
+    let mut buffered: Vec<_> = buffered.into_iter().collect();
+    buffered.sort_by_key(|event| parse_cursor(&event.cursor));
+    for event in buffered {
+        if parse_cursor(&event.cursor) > watermark {
+            state = apply(state, event);
+        }
+    }
+    state
 }
 
 /// The connect loop of the current generation is still running.
@@ -338,7 +415,12 @@ fn endpoint(base: &str, path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{endpoint, loop_is_running};
+    use super::{endpoint, loop_is_running, reconcile_snapshot};
+    use crate::observatory::domain::{
+        Correlation, EventEnvelope, EventKind, EventPayload, ExecutionPhase, IntegrityState,
+        ObservatorySnapshot, ObservatoryState, Producer, Topology, TruthProvenance,
+    };
+    use crate::observatory::reducer::apply;
 
     #[test]
     fn refresh_restarts_only_a_stopped_connect_loop() {
@@ -347,6 +429,92 @@ mod tests {
         assert!(!loop_is_running(None, 3));
         // Stopped or superseded by a newer generation.
         assert!(!loop_is_running(Some(2), 3));
+    }
+
+    fn admitted(cursor: u64) -> EventEnvelope {
+        EventEnvelope {
+            schema_version: 1,
+            cursor: cursor.to_string(),
+            event_id: format!("event-{cursor}"),
+            observatory_id: "obs".into(),
+            daemon_instance_id: "boot".into(),
+            occurred_at: cursor.to_string(),
+            recorded_at: cursor.to_string(),
+            kind: EventKind::ExecutionAdmitted,
+            truth: TruthProvenance::HostObserved,
+            producer: Producer::default(),
+            topology: Topology {
+                execution_id: format!("exec-{cursor}"),
+                ..Default::default()
+            },
+            correlation: Correlation::default(),
+            payload: EventPayload::ExecutionAdmitted {
+                phase: ExecutionPhase::Admitted,
+                labels: vec![format!("agent {cursor}")],
+            },
+        }
+    }
+
+    fn snapshot_at(watermark: u64) -> ObservatorySnapshot {
+        ObservatorySnapshot {
+            watermark_cursor: watermark.to_string(),
+            earliest_available_cursor: "1".into(),
+            observatory_id: "obs".into(),
+            daemon_instance_id: "boot".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn refresh_folds_events_buffered_while_the_snapshot_was_in_flight() {
+        // The floor was at 8 when Refresh started; the daemon snapshotted at
+        // 10 and the stream delivered 9, 11 and 12 before the response landed.
+        let mut state = apply(ObservatoryState::default(), admitted(7));
+        state = apply(state, admitted(8));
+        let reconciled = reconcile_snapshot(
+            snapshot_at(10),
+            &state,
+            [admitted(9), admitted(11), admitted(12)],
+        );
+        assert_eq!(reconciled.cursor, 12);
+        assert_eq!(reconciled.integrity, IntegrityState::Live);
+        assert!(reconciled.nodes.contains_key("exec-11"));
+        assert!(reconciled.nodes.contains_key("exec-12"));
+        assert!(!reconciled.seen_event_ids.contains("event-9"));
+    }
+
+    #[test]
+    fn buffered_events_at_or_below_the_watermark_are_dropped() {
+        let state = apply(ObservatoryState::default(), admitted(7));
+        let reconciled = reconcile_snapshot(snapshot_at(10), &state, [admitted(9), admitted(10)]);
+        assert_eq!(reconciled.cursor, 10);
+        // Already part of the snapshot's nodes; folding them again would be a duplicate.
+        assert!(!reconciled.seen_event_ids.contains("event-9"));
+        assert!(!reconciled.seen_event_ids.contains("event-10"));
+    }
+
+    #[test]
+    fn buffered_events_fold_in_cursor_order_whatever_the_arrival_order() {
+        let state = ObservatoryState::default();
+        let reconciled = reconcile_snapshot(
+            snapshot_at(10),
+            &state,
+            [admitted(12), admitted(11), admitted(13)],
+        );
+        assert_eq!(reconciled.cursor, 13);
+        assert_eq!(reconciled.integrity, IntegrityState::Live);
+        assert!(reconciled.nodes.contains_key("exec-11"));
+        assert!(reconciled.nodes.contains_key("exec-12"));
+        assert!(reconciled.nodes.contains_key("exec-13"));
+    }
+
+    #[test]
+    fn refresh_without_buffered_events_stays_at_the_watermark() {
+        let mut state = apply(ObservatoryState::default(), admitted(7));
+        state = apply(state, admitted(8));
+        let reconciled = reconcile_snapshot(snapshot_at(10), &state, []);
+        assert_eq!(reconciled.cursor, 10);
+        assert_eq!(reconciled.integrity, IntegrityState::Live);
     }
 
     #[test]
