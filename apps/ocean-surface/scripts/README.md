@@ -40,6 +40,10 @@ and [`run-tauri.sh`](../run-tauri.sh).
 - [`native-events.test.mjs`](native-events.test.mjs) —
   `node --test scripts/native-events.test.mjs` tests native event registration,
   readiness and replay ordering, and cleanup using mocked Tauri APIs.
+- [`observatory-forced-colors.test.mjs`](observatory-forced-colors.test.mjs) —
+  `node --test scripts/observatory-forced-colors.test.mjs` checks the Ocean Floor
+  forced-colors block in `styles/observatory.css`: attention priorities as text,
+  borders instead of color tints, and the Highlight/HighlightText selected row.
 - [`social-cards.test.mjs`](social-cards.test.mjs) —
   `node scripts/social-cards.test.mjs` runs the page script from `index.html`
   against a small fake page and checks the elements of the agent's TikTok,

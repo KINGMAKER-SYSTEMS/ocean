@@ -592,7 +592,7 @@ uses up no wake.
 | Tasks go down only, to a new helper or to one of the sender's own | `built` |
 | Questions go up only. So two sessions can never wait for each other | `built` |
 | Only the session that gave a task can answer its question with a tool. Over HTTP it can be anybody who may use the daemon | `built` |
-| Any other session can only be sent a note, and a person approves each one, even where Ocean skips ordinary prompts | `planned` |
+| Any other session can only be sent a note, and a person approves each one, even where Ocean skips ordinary prompts | `built` |
 | The tools exist only where a person is present: for `tui`, `surface-web`, `surface-tauri`, `surface-extension` and `acp-zed`, and for helpers. A named agent gets only those that it lists | `built` |
 | A helper gets only tools that its agent and its sender both have. This is saved with the task and holds for its first turn, a resume, every wake and every later task | `built` |
 | It also gets `session_ask` if its agent lists it, whatever its sender has | `built` |
