@@ -15,7 +15,10 @@ use leptos::prelude::*;
 use crate::daemon::Daemon;
 use adapter::ObservatoryClient;
 use domain::IntegrityState;
-use floor_body::{connection_details, floor_body, FloorBody, UNABLE_TO_CONNECT};
+use floor_body::{
+    connection_details, floor_body, replay_disabled, FloorBody, DEGRADED_BANNER,
+    REQUEST_FRESH_SNAPSHOT, UNABLE_TO_CONNECT,
+};
 use inspector::ExecutionInspector;
 use scene::FloorScene;
 use semantic_list::SemanticExecutionList;
@@ -181,9 +184,16 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
 
             <Show when=move || client.state.get().integrity != IntegrityState::Live>
                 <div class="ocean-floor__integrity" role="status">
-                    <strong>{move || client.state.get().integrity.label()}</strong>
-                    <span>{move || client.state.get().last_error.unwrap_or_else(|| "Requesting a fresh snapshot.".into())}</span>
-                    <button type="button" on:click=move |_| refresh_or_resume()>"Refresh"</button>
+                    <strong>{DEGRADED_BANNER}</strong>
+                    <span>{move || {
+                        let state = client.state.get();
+                        format!(
+                            "{} · {}",
+                            state.integrity.label(),
+                            state.last_error.unwrap_or_else(|| "Requesting a fresh snapshot.".into())
+                        )
+                    }}</span>
+                    <button type="button" on:click=move |_| refresh_or_resume()>{REQUEST_FRESH_SNAPSHOT}</button>
                 </div>
             </Show>
 
@@ -223,6 +233,7 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 <button
                     type="button"
                     class:active=move || !replay.get()
+                    disabled=move || replay_disabled(client.state.get().integrity, !client.state.get().nodes.is_empty())
                     on:click=move |_| {
                         replay.set(false);
                         client.connect(base_url);
@@ -232,6 +243,7 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 <input
                     type="range"
                     aria-label="Replay cursor"
+                    disabled=move || replay_disabled(client.state.get().integrity, !client.state.get().nodes.is_empty())
                     min=move || client.state.get().earliest_cursor.to_string()
                     max=move || replay_max.get().max(client.state.get().cursor).to_string()
                     prop:value=move || client.state.get().cursor.to_string()

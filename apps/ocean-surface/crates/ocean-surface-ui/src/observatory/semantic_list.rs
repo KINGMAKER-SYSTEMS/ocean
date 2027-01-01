@@ -11,6 +11,18 @@ use super::domain::{short_id, ExecutionPhase, ExecutionState, ObservatoryState};
 /// Most rows the list shows; executions past it collapse into one aggregate row.
 pub const VISIBLE_ROW_CAP: usize = 500;
 
+/// Text of the empty list (reducer contract §5.5).
+pub const EMPTY_LIST_TEXT: &str =
+    "No executions to display. The daemon has started. Awaiting agent activity...";
+
+/// Spoken label of the aggregate row, after the overflow count (reducer contract §9.2).
+pub const AGGREGATE_ARIA_SUFFIX: &str = "more executions. Select to expand.";
+
+/// Spoken label of the aggregate row's summary for `overflow` hidden executions.
+pub fn aggregate_aria_label(overflow: usize) -> String {
+    format!("{overflow} {AGGREGATE_ARIA_SUFFIX}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemanticRow {
     pub execution_id: String,
@@ -334,8 +346,7 @@ pub fn SemanticExecutionList(
                 when=move || !layout.get().is_empty()
                 fallback=|| view! {
                     <div class="ocean-floor__empty">
-                        <strong>"The floor is quiet."</strong>
-                        <span>"Start an Ocean turn and its truthful execution state will appear here."</span>
+                        <span>{EMPTY_LIST_TEXT}</span>
                     </div>
                 }
             >
@@ -370,7 +381,7 @@ pub fn SemanticExecutionList(
                 </Show>
                 <Show when=move || !layout.get().overflow.is_empty()>
                     <details class="ocean-floor__aggregate">
-                        <summary>
+                        <summary aria-label=move || aggregate_aria_label(layout.get().overflow.len())>
                             {move || format!("+ {} more executions — aggregate view only", layout.get().overflow.len())}
                         </summary>
                         <ul class="ocean-floor__aggregate-list">
@@ -418,6 +429,33 @@ mod tests {
             last_cursor: 1,
             duration_millis: None,
         }
+    }
+
+    #[test]
+    fn contract_strings_are_pinned() {
+        assert_eq!(
+            EMPTY_LIST_TEXT,
+            "No executions to display. The daemon has started. Awaiting agent activity..."
+        );
+        assert_eq!(
+            aggregate_aria_label(3),
+            "3 more executions. Select to expand."
+        );
+        let nodes = map((0..VISIBLE_ROW_CAP + 3)
+            .map(|i| {
+                exec(
+                    &format!("e{i:04}"),
+                    None,
+                    ExecutionPhase::Finished,
+                    "2026-07-17T00:00:00Z",
+                )
+            })
+            .collect());
+        let layout = build_semantic_layout(&nodes, VISIBLE_ROW_CAP);
+        assert_eq!(
+            aggregate_aria_label(layout.overflow.len()),
+            "3 more executions. Select to expand."
+        );
     }
 
     fn map(items: Vec<ExecutionState>) -> BTreeMap<String, ExecutionState> {

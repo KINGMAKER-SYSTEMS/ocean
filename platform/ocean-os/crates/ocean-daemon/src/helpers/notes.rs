@@ -1,6 +1,9 @@
 //! `session_send` with a `note`: a row that tells a session something, and starts nothing.
 
+use std::sync::Arc;
+
 use chrono::Utc;
+use ocean_agent::AgentRuntime;
 use ocean_agent_sdk::AgentTurnId;
 use ocean_core::{RequestId, SessionId};
 use ocean_store::{RoomStoreError, SessionMessage, SessionMessageStore};
@@ -23,7 +26,7 @@ impl SendingTurn {
         };
         // A session that is neither helper nor sender gets the note only because a person
         // allowed this very call: the tool asked first (`note_preview`), and a call that
-        // was denied or had nobody to ask never gets here.
+        // was denied or had nobody to ask never gets here. It must also be a session.
         let to = named
             .trim()
             .parse::<SessionId>()
@@ -32,6 +35,22 @@ impl SendingTurn {
             return Err("a session cannot send a note to itself".into());
         }
         let (from, label) = (self.session, self.client.name);
+        let message = self.message.try_id().flatten();
+        let messages = &self.state.session_messages;
+        let is_related = messages.with_store(move |store| related(store, from, to, message));
+        if !is_related.await.map_err(unreadable)? {
+            let runtime = Arc::clone(&self.state.runtime);
+            let found = tokio::task::spawn_blocking(move || exists(&runtime, to));
+            match found.await {
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => return Err(unknown(&named)),
+                _ => {
+                    return Err(format!(
+                        "cannot tell whether session {to} exists, so no note was saved"
+                    ))
+                }
+            }
+        }
         let now = Utc::now().timestamp_millis();
         let row = SessionMessage {
             from_label: label.to_owned(),
@@ -73,6 +92,11 @@ impl SendingTurn {
                 read.unwrap_or(false)
             })
             .unwrap_or(false);
+        // No session has that id: `note` refuses it, and nobody is asked. What cannot be
+        // read asks.
+        if !is_related && exists(&self.state.runtime, to) == Some(false) {
+            return None;
+        }
         (!is_related).then(|| {
             json!({
                 "session_id": to.to_string(),
@@ -84,7 +108,13 @@ impl SendingTurn {
 }
 
 fn unknown(named: &str) -> String {
-    format!("this session has no helper and no sender with the session id {named:?}, so it cannot send a note there")
+    format!("no session has the id {named:?}, so no note was sent")
+}
+
+/// Whether a session with this id is on this daemon, or `None` where that cannot be read.
+fn exists(runtime: &AgentRuntime, session: SessionId) -> Option<bool> {
+    let found = runtime.session_detail_optional(session);
+    found.ok().map(|found| found.is_some())
 }
 
 /// Whether `from` sent `to` a task, or `to` sent the message that `from` works on.
