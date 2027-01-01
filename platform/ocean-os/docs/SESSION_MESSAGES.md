@@ -51,7 +51,7 @@ gate of either.
   chat waited for. Nobody wrote its message. See [Wakes](#wakes).
 - **Helper**: a session that works on another session's task. See [Helpers](#helpers).
 - **Question**: a message from a task to whoever gave it. See [Questions](#questions).
-- **Note** (`planned`): a message that expects nothing back. The receiver reads it
+- **Note** (`built`): a message that expects nothing back. The receiver reads it
   between two tool calls or with its next turn. A note never starts a turn.
 - **Open**: a message is open while a task beneath it has not ended, its question has no
   answer, or its session is still to be woken for a result.
@@ -81,7 +81,7 @@ whoever was told that a turn started finds its message again after a power cut.
 | `result` | The text and how the turn ended. Of a question, the answer | `built` |
 | `body` | The request, only while Ocean may still run it, and what is known about its last wait. Of a question, its text while it is open | `built` |
 | `cancel_ms` | When it was first asked to stop, by somebody or by its deadline | `built` |
-| `kind` | `task`, `job` or `question`. A row of the kind `asked` tells a session of a question, and a `note` tells it something and expects nothing back (`done`, no `reply`, read when `started_ms` is set, deleted after 7 days unread). No call lists them | `built` |
+| `kind` | `task`, `job`, `question` or `note`. A row of the kind `asked` tells a session of a question, and a `note` tells it something and expects nothing back (`done`, no `reply`, read when `started_ms` is set, deleted after 7 days unread). No call lists them | `built` |
 | `from_session` | The session that sent it, filled in by Ocean and never by the sender | `built` |
 | `from_turn` | The turn that sent it | `built` |
 | `parent_id` | The message that the sender was working on | `built` |
@@ -147,7 +147,7 @@ and the web app, which show one line for each below the chat that sent it.
 | --- | --- | --- |
 | `session_send` | Gives a task to a new helper, which is a folder agent, or to one that the session already has | `built` |
 | `session_send` with `reply_to` | Answers a question of one of its helpers | `built` |
-| `session_send` with `note` | Leaves a note | `planned` |
+| `session_send` with `note` | Leaves a note | `built` |
 | `session_list` | Shows who gave the session its task, its helpers with their states and questions, and results that have not reached it yet | `built` |
 | `session_ask` | Asks whoever gave the task. The turn ends with it | `built` |
 | `session_cancel` | Stops a task that the session sent, with everything beneath it | `built` |
@@ -624,7 +624,7 @@ guesses.
 | Wakes in a row without a message from anybody | 20 | `built` |
 | Time to answer a question | 24 h | `built` |
 | Time for a queued room mention | 1 h | `planned` |
-| Time for a note to be read | 7 days | `planned` |
+| Time for a note to be read | 7 days | `built` |
 
 ## When things go wrong
 
