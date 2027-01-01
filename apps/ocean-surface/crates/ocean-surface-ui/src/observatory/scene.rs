@@ -12,6 +12,8 @@ use super::layout::{
     TILE_W,
 };
 
+mod selection_scroll;
+
 type RafHolder = Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>;
 type ResizeHolder = Rc<RefCell<Option<Closure<dyn FnMut(js_sys::Array, web_sys::ResizeObserver)>>>>;
 type ArrivalLog = Rc<RefCell<ArrivalState>>;
@@ -239,6 +241,9 @@ pub fn FloorScene(
     let effect_palette = palette.clone();
     let effect_arrivals = arrivals.clone();
     let centered_once = Rc::new(Cell::new(false));
+    // The selection last handled by the viewport: only an operator selection
+    // change scrolls, never a live event, layout update or zoom change.
+    let last_scrolled_selection: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     Effect::new(move |_| {
         let _ = state.get();
         let _ = selected.get();
@@ -261,6 +266,23 @@ pub fn FloorScene(
                     centered_once.set(true);
                 }
             }
+        }
+        let current_selection = selected.get();
+        if *last_scrolled_selection.borrow() != current_selection {
+            if let (Some(id), Some(viewport)) = (current_selection.as_deref(), viewport_ref.get()) {
+                let element: &web_sys::Element = viewport.as_ref();
+                if selection_scroll::scroll_to_station(
+                    element,
+                    &layout.get_untracked(),
+                    id,
+                    zoom.get_untracked(),
+                    prefers_reduced_motion(),
+                ) {
+                    // The operator now owns the viewport; skip first framing.
+                    centered_once.set(true);
+                }
+            }
+            *last_scrolled_selection.borrow_mut() = current_selection;
         }
         draw_current(
             canvas_ref,

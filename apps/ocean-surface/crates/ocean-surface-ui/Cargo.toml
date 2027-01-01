@@ -34,6 +34,9 @@ web-sys = { version = "0.3", features = [
   "History",
   "Document",
   "Element",
+  # Ocean Floor selection pans the scene viewport (observatory/scene/selection_scroll.rs)
+  "ScrollToOptions",
+  "ScrollBehavior",
   "HtmlElement",
   "HtmlDialogElement",
   "HtmlInputElement",
