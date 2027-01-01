@@ -123,6 +123,11 @@ impl TurnMessage {
         })))
     }
 
+    /// The id of the message now, or `None` where another task holds it.
+    fn try_id(&self) -> Option<Option<AgentTurnId>> {
+        self.0.try_lock().ok().map(|slot| slot.id())
+    }
+
     /// Whoever saves something beneath the message holds this meanwhile.
     pub(crate) async fn lock(&self) -> MutexGuard<'_, Slot> {
         self.0.lock().await
@@ -876,7 +881,7 @@ impl AgentTool for SendTool {
             "type": "object",
             "properties": {
                 "text": {"type": "string", "description": "The task, with all that the helper has to know and what it is to report. With `reply_to`, the answer. Give this or `note`."},
-                "note": {"type": "string", "description": "A note for `session_id`, which is a helper of this chat or the session that gave this one its task. It starts no turn and gets no answer. Give this or `text`."},
+                "note": {"type": "string", "description": "A note for `session_id`: a helper of this chat, the session that gave this one its task, or any other session, which a person has to allow each time. It starts no turn and gets no answer. Give this or `text`."},
                 "reply_to": {"type": "string", "description": "The id of a question that a helper has asked. Then only `text` counts beside it."},
                 "agent": {"type": "string", "description": "The agent that is to be the helper. Leave it out with `session_id`."},
                 "session_id": {"type": "string", "description": "Another task for a helper that this chat already has. It still knows the earlier ones. With `note`, the session that gets it."},
@@ -888,6 +893,10 @@ impl AgentTool for SendTool {
     /// What the helper does is not the work of the call.
     fn writes_files(&self) -> bool {
         false
+    }
+    /// A note to a session that is neither a helper nor the sender waits for a person.
+    fn explicit_permission_preview(&self, args: &Value) -> Result<Option<Value>, String> {
+        Ok(self.turn.note_preview(args))
     }
     async fn execute(&self, _: &str, args: Value) -> Result<AgentToolResult, String> {
         let args = serde_json::from_value(args).map_err(|error| error.to_string())?;

@@ -778,6 +778,14 @@ impl SessionMessages {
         Ok(tokio::task::spawn_blocking(move || work(&lock(&store))).await??)
     }
 
+    /// One short read now, for a call that cannot wait (`explicit_permission_preview`).
+    pub(crate) fn read_now<T>(
+        &self,
+        work: impl FnOnce(&SessionMessageStore) -> Result<T, RoomStoreError>,
+    ) -> Result<T, RoomStoreError> {
+        work(&lock(&self.store))
+    }
+
     async fn write(self: &Arc<Self>, id: AgentTurnId, outcome: Outcome) -> anyhow::Result<()> {
         let messages = Arc::clone(self);
         self.with_store(move |store| {
