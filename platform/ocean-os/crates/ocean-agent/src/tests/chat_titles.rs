@@ -338,3 +338,93 @@ async fn a_provider_that_the_chat_did_not_use_never_sees_it() {
         );
     }
 }
+
+/// A runtime of a folder whose `ocean.toml` is `settings`, with a key for two providers.
+fn tiny_runtime(folder: &Path, settings: &str) -> AgentRuntime {
+    std::fs::write(folder.join("ocean.toml"), settings).unwrap();
+    let mut rt = chat_runtime(folder, &Provider::new(&[], 0));
+    let keys = [("OCEAN_GLM_API_KEY", "a"), ("OCEAN_DEEPSEEK_API_KEY", "b")];
+    rt.test_env = Some(provider_env(&keys));
+    rt
+}
+
+/// The model that would write the title of a chat of `glm`.
+fn model_for_title(rt: &AgentRuntime, local_only: bool) -> Option<String> {
+    let mut session =
+        session::Session::new_with_route(SessionId::new_v4(), "glm-5.4".into(), "glm".into());
+    session.client_type = Some("tui".into());
+    session.effective_provider = Some("glm".into());
+    session.effective_model = Some("glm-5.4".into());
+    session.local_only = local_only.then_some(true);
+    session.messages.push(Message::user_text("paint it"));
+    let call = session::TitleCall::due(&mut session).unwrap();
+    let state = rt.state_for_title(&call)?;
+    Some(state.provider_config.selection.model)
+}
+
+#[tokio::test]
+async fn the_tiny_role_writes_the_title_when_it_can() {
+    let folder = tempfile::tempdir().unwrap();
+    let rt = tiny_runtime(folder.path(), "[roles]\ntiny = 'glm/glm-5.2'\n");
+    assert_eq!(model_for_title(&rt, false).as_deref(), Some("glm-5.2"));
+
+    // The call that a turn makes asks that model.
+    let provider = Provider::new(&["Paint the lighthouse"], 2);
+    let mut rt = chat_runtime(folder.path(), &provider);
+    rt.test_env = Some(provider_env(&[("OCEAN_GLM_API_KEY", "a")]));
+    let id = SessionId::new_v4();
+    turn(&rt, id, "can you please look at this", "tui").await;
+    until("the title", || title(&rt, id).0.is_some()).await;
+    assert_eq!(provider.asked.lock().unwrap()[0].0, "glm-5.2");
+}
+
+#[tokio::test]
+async fn a_tiny_model_of_another_provider_is_not_asked() {
+    let without = tempfile::tempdir().unwrap();
+    let today = model_for_title(&tiny_runtime(without.path(), ""), false);
+    assert_eq!(today.as_deref(), Some("glm-5.3-flash"));
+    for tiny in ["deepseek/deepseek-flash", "  ", ""] {
+        let folder = tempfile::tempdir().unwrap();
+        let rt = tiny_runtime(folder.path(), &format!("[roles]\ntiny = '{tiny}'\n"));
+        assert_eq!(model_for_title(&rt, false), today, "{tiny:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_tiny_role_may_end_in_a_level_and_name_another_role() {
+    for settings in [
+        "[roles]\ntiny = 'glm/glm-5.2:low'\n",
+        "[roles]\ntiny = 'cheap'\ncheap = 'glm/glm-5.2'\n",
+        "[roles]\ntiny = 'cheap:high'\ncheap = 'glm/glm-5.2'\n",
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let rt = tiny_runtime(folder.path(), settings);
+        assert_eq!(
+            model_for_title(&rt, false).as_deref(),
+            Some("glm-5.2"),
+            "{settings}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unusable_tiny_model_leaves_the_order_as_it_was() {
+    // A provider that does not exist, a whole agent, and a model of another provider.
+    for tiny in [
+        "no-such-provider/x",
+        "grok/grok-4.7",
+        "deepseek/deepseek-flash",
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let rt = tiny_runtime(folder.path(), &format!("[roles]\ntiny = '{tiny}'\n"));
+        assert_eq!(
+            model_for_title(&rt, false).as_deref(),
+            Some("glm-5.3-flash"),
+            "{tiny}"
+        );
+    }
+    // A chat that stays local gets no hosted model, tiny or not.
+    let folder = tempfile::tempdir().unwrap();
+    let rt = tiny_runtime(folder.path(), "[roles]\ntiny = 'glm/glm-5.2'\n");
+    assert_eq!(model_for_title(&rt, true), None);
+}
