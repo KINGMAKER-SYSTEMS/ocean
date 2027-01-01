@@ -2,6 +2,7 @@ use leptos::prelude::*;
 
 use super::domain::{short_id, ExecutionState, ObservatoryState, TruthProvenance};
 
+mod aggregate;
 mod model;
 
 #[component]
@@ -30,22 +31,20 @@ pub fn ExecutionInspector(
                     let Some(node) = current.nodes.get(&execution_id).cloned() else {
                         return ().into_any();
                     };
+                    // Reducer contract §6.3: an execution the list collapsed
+                    // into its aggregate row gets the notice, not details.
+                    if aggregate::is_in_aggregate_view(&current.nodes, &execution_id) {
+                        return (
+                            inspector_head(node.label(), selected),
+                            view! { <p role="status">{aggregate::AGGREGATE_VIEW_NOTICE}</p> },
+                        )
+                            .into_any();
+                    }
                     let topology = topology(&current, &node);
                     let session_id = node.session_id.clone();
                     let transcript_session = session_id.clone();
                     view! {
-                        <div class="ocean-floor__inspector-head">
-                            <div>
-                                <span class="ocean-floor__inspector-kicker">"Execution station"</span>
-                                <h2>{node.label()}</h2>
-                            </div>
-                            <button
-                                class="ocean-floor__icon-button"
-                                type="button"
-                                aria-label="close inspector"
-                                on:click=move |_| selected.set(None)
-                            >"✕"</button>
-                        </div>
+                        {inspector_head(node.label(), selected)}
                         <div class="ocean-floor__status-line">
                             <span class=format!("ocean-floor__phase is-{}", node.phase.label().replace(' ', "-"))>
                                 {node.phase.label()}
@@ -123,6 +122,25 @@ pub fn ExecutionInspector(
 /// Reducer contract §9.1: Escape inside the inspector closes it like the close button.
 fn closes_inspector(key: &str) -> bool {
     key == "Escape"
+}
+
+/// The heading row every inspector body shares: kicker, execution label, and
+/// the close button Escape mirrors.
+fn inspector_head(label: String, selected: RwSignal<Option<String>>) -> impl IntoView {
+    view! {
+        <div class="ocean-floor__inspector-head">
+            <div>
+                <span class="ocean-floor__inspector-kicker">"Execution station"</span>
+                <h2>{label}</h2>
+            </div>
+            <button
+                class="ocean-floor__icon-button"
+                type="button"
+                aria-label="close inspector"
+                on:click=move |_| selected.set(None)
+            >"✕"</button>
+        </div>
+    }
 }
 
 /// One related execution in the Topology section. `navigable` is false when the
@@ -301,6 +319,14 @@ mod tests {
             let needle = format!("<ul role=\"list\" aria-label=\"{name}\">");
             assert!(source.contains(&needle), "missing labelled list: {name}");
         }
+    }
+
+    #[test]
+    fn aggregate_notice_is_a_status_and_keeps_the_close_button() {
+        let source = include_str!("inspector.rs");
+        assert!(source.contains("role=\"status\""));
+        assert!(source.contains("aria-label=\"close inspector\""));
+        assert!(source.contains("aggregate::AGGREGATE_VIEW_NOTICE"));
     }
 
     #[test]
