@@ -612,6 +612,9 @@ pub(crate) struct SessionMessages {
     unsaved: Mutex<HashMap<AgentTurnId, Outcome>>,
     /// Sessions whose own turn a restart cut off and that go on with it first.
     interrupted_sessions: Mutex<HashSet<SessionId>>,
+    /// Chats a person is taking a turn back from, while the undo waits for the chat
+    /// and runs. No queued message of them starts before the undo is over.
+    undo_pending: Mutex<HashSet<SessionId>>,
     /// Messages that have been asked to stop and whose turns do not know yet.
     stopping: Mutex<Vec<AgentTurnId>>,
     /// What clients were told last about the chats that wait for a provider.
@@ -634,6 +637,20 @@ pub(crate) struct SessionMessages {
     shutdown: CancellationToken,
 }
 
+/// Keeps the queued messages of a chat from starting while a person's undo of it is
+/// pending. Dropping it lets the dispatcher look again.
+pub(crate) struct PendingUndo {
+    messages: Arc<SessionMessages>,
+    session: SessionId,
+}
+
+impl Drop for PendingUndo {
+    fn drop(&mut self) {
+        lock(&self.messages.undo_pending).remove(&self.session);
+        self.messages.news.notify_one();
+    }
+}
+
 impl SessionMessages {
     fn new(
         store: SessionMessageStore,
@@ -654,6 +671,7 @@ impl SessionMessages {
             unfinished: Mutex::default(),
             unsaved: Mutex::default(),
             interrupted_sessions: Mutex::default(),
+            undo_pending: Mutex::default(),
             stopping: Mutex::default(),
             told: Mutex::default(),
             waited_before: Mutex::default(),
@@ -758,6 +776,14 @@ impl SessionMessages {
     ) -> anyhow::Result<T> {
         let store = Arc::clone(&self.store);
         Ok(tokio::task::spawn_blocking(move || work(&lock(&store))).await??)
+    }
+
+    /// One short read now, for a call that cannot wait (`explicit_permission_preview`).
+    pub(crate) fn read_now<T>(
+        &self,
+        work: impl FnOnce(&SessionMessageStore) -> Result<T, RoomStoreError>,
+    ) -> Result<T, RoomStoreError> {
+        work(&lock(&self.store))
     }
 
     async fn write(self: &Arc<Self>, id: AgentTurnId, outcome: Outcome) -> anyhow::Result<()> {
@@ -928,6 +954,22 @@ impl SessionMessages {
     pub(crate) fn continued(&self, session_id: SessionId) {
         lock(&self.interrupted_sessions).remove(&session_id);
         self.news.notify_one();
+    }
+
+    /// A person's undo of `session` is pending: it waits for the chat, then runs.
+    /// While the marker lives, the dispatcher starts no queued message of the chat,
+    /// which would run on what the person takes back.
+    pub(crate) fn undo_pending(self: &Arc<Self>, session: SessionId) -> PendingUndo {
+        lock(&self.undo_pending).insert(session);
+        PendingUndo {
+            messages: Arc::clone(self),
+            session,
+        }
+    }
+
+    /// Whether a person's undo of the chat is pending, before its next queued message.
+    pub(crate) fn is_undo_pending(&self, session: SessionId) -> bool {
+        lock(&self.undo_pending).contains(&session)
     }
 
     /// Whether all that is known about a message is in its row.
@@ -1262,7 +1304,12 @@ impl SessionMessages {
             let now = Utc::now();
             let before = |days: u32| (now - DAY * days).timestamp_millis();
             let (results, rows) = (before(RESULT_DAYS), before(ROW_DAYS));
-            let cleaned = self.with_store(move |store| store.clean_up(results, rows));
+            let at = now.timestamp_millis();
+            // A note that nobody read in `NOTE_DAYS` days goes as well.
+            let cleaned = self.with_store(move |store| {
+                store.clean_up(results, rows)?;
+                store.expire_notes(at).map(drop)
+            });
             if let Err(error) = cleaned.await {
                 tracing::warn!(%error, "could not clean up old messages");
             }
@@ -1867,9 +1914,12 @@ pub(crate) struct ListQuery {
     session: Option<SessionId>,
     state: Option<String>,
     limit: Option<u32>,
+    /// The first message of one chain, which is listed with all beneath it.
+    origin: Option<String>,
 }
 
 /// `GET /v1/messages`: the newest rows as they are saved, without results.
+/// `origin` narrows the list to one whole chain; an unknown one lists nothing.
 pub(crate) async fn list(
     State(state): State<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
@@ -1881,9 +1931,20 @@ pub(crate) async fn list(
                      cancelled or interrupted";
         read_error(StatusCode::BAD_REQUEST, error)
     })?;
+    let origin = query
+        .origin
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map_err(|_| {
+            read_error(
+                StatusCode::BAD_REQUEST,
+                "invalid origin filter: expected a message id",
+            )
+        })?;
     let limit = query.limit.unwrap_or(LONGEST_LIST).min(LONGEST_LIST);
     let messages = state.session_messages;
-    let rows = messages.with_store(move |store| store.list(query.session, filter, limit));
+    let rows = messages.with_store(move |store| store.list(query.session, filter, limit, origin));
     let rows = rows.await.map_err(|error| lookup_failed(&error))?;
     let rows: Vec<_> = rows.iter().map(listed).collect();
     Ok(Json(json!({ "ok": true, "messages": rows })))
@@ -3210,6 +3271,7 @@ mod tests {
             "/v1/messages?state=lost".into(),
             "/v1/messages?session=lost".into(),
             "/v1/messages?limit=-1".into(),
+            "/v1/messages?origin=lost".into(),
         ] {
             let (status, body) = fixture.get(&path).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
@@ -3276,6 +3338,72 @@ mod tests {
         }
     }
 
+    /// `origin` lists one whole chain, the first message with all beneath it,
+    /// and nothing of another chain.
+    #[tokio::test]
+    async fn the_list_of_one_origin_holds_that_chain_only() {
+        let fixture = Fixture::new().await;
+        let ids = [
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ];
+        let mut turns = Vec::new();
+        for (at, id) in ids.into_iter().enumerate() {
+            turns.push(fixture.begin(id).await);
+            if at == 2 {
+                turns[0].finish(&ended(true, "completed", "")).await;
+            }
+        }
+        let [first, child, other, stray] = ids.map(|id| id.to_string());
+        // Two chains: `child` beneath `first`, and `stray` beneath `other`.
+        fixture.sql(&format!(
+            "UPDATE session_messages SET parent_id = '{first}', origin = '{first}', depth = 1 \
+             WHERE id IN ('{first}', '{child}');"
+        ));
+        fixture.sql(&format!(
+            "UPDATE session_messages SET parent_id = '{other}', origin = '{other}', depth = 1 \
+             WHERE id IN ('{other}', '{stray}');"
+        ));
+        let list = async |query: &str| -> (StatusCode, Vec<Value>) {
+            let (status, body) = fixture.get(&format!("/v1/messages{query}")).await;
+            (
+                status,
+                body["messages"].as_array().cloned().unwrap_or_default(),
+            )
+        };
+        let chain = format!("?origin={first}");
+        let (status, rows) = list(&chain).await;
+        assert_eq!(status, StatusCode::OK, "{rows:?}");
+        let rows: Vec<_> = rows.iter().map(|row| row["id"].clone()).collect();
+        assert_eq!(
+            rows,
+            [json!(child), json!(first)],
+            "newest first, and no stray"
+        );
+        let (_, rows) = list(&format!("{chain}&state=running")).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0]["id"],
+            json!(child),
+            "the state filter combines with origin"
+        );
+        let (_, rows) = list(&format!("?origin={first}&limit=1")).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["id"], json!(child), "the limit holds for a chain");
+        let (status, rows) = list(&format!("?origin={}", Uuid::new_v4())).await;
+        assert_eq!(
+            (status, rows.len()),
+            (StatusCode::OK, 0),
+            "an unknown origin is empty"
+        );
+        for query in ["?origin=not-an-id", "?origin=%20"] {
+            let (status, _) = list(query).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query} is refused");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn old_results_and_rows_are_cleaned_up_at_startup_and_every_day() {
         let fixture = Fixture::new().await;
@@ -3312,6 +3440,27 @@ mod tests {
         }
         fixture.state.shutdown.cancel();
         clean_up.unwrap().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_note_that_nobody_read_goes_with_the_daily_clean_up() {
+        let fixture = Fixture::new().await;
+        let messages = &fixture.state.session_messages;
+        let chat = SessionId::new_v4();
+        let now = Utc::now().timestamp_millis();
+        let (old, fresh) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, days) in [(old, 8), (fresh, 6)] {
+            let row = SessionMessage::new(id, Some(chat), now - days * 24 * 60 * 60 * 1000);
+            messages
+                .with_store(move |store| store.save_note(&row, chat, "n"))
+                .await
+                .unwrap();
+        }
+        let clean_up = tokio::spawn(Arc::clone(messages).clean_up_daily());
+        wait_for(async || fixture.row(old).await.is_none().then_some(())).await;
+        assert!(fixture.row(fresh).await.is_some());
+        fixture.state.shutdown.cancel();
+        clean_up.await.unwrap();
     }
 
     #[tokio::test]
@@ -4111,6 +4260,10 @@ mod tests {
             (
                 "Time to answer a question",
                 format!("{} h", questions::ANSWER_TIME.as_secs() / 3_600),
+            ),
+            (
+                "Time for a note to be read",
+                format!("{} days", ocean_store::session_messages::NOTE_DAYS),
             ),
         ];
         assert_eq!(documented, limits);

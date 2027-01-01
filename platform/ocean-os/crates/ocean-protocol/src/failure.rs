@@ -159,6 +159,7 @@ pub(crate) fn classify(status: u16, body: &str) -> Failure {
         .as_ref()
         .and_then(|json| named_class(status, json))
         .or_else(|| marked_class(status, body))
+        .or_else(|| anthropic_spent(status, json.as_ref()?))
         .unwrap_or_else(|| status_class(status, body));
     let fair_use = json
         .as_ref()
@@ -478,6 +479,28 @@ fn marked_class(status: u16, body: &str) -> Option<FailureClass> {
         Some(FailureClass::QuotaSpent)
     } else if marked(&["insufficient_balance"]) {
         Some(FailureClass::NoBalance)
+    } else {
+        None
+    }
+}
+
+/// Anthropic refuses an organization without credit, or past the spend limit that
+/// its owner set, with a 400 of the same type as a malformed request. Only the
+/// message tells them apart. It has to start with Anthropic's own sentence: a
+/// message about a malformed request can quote the prompt further on.
+fn anthropic_spent(status: u16, json: &Value) -> Option<FailureClass> {
+    let error = &json["error"];
+    if status != 400 || json["type"] != "error" || error["type"] != "invalid_request_error" {
+        return None;
+    }
+    let message = error["message"].as_str()?;
+    let says = |sentence: &str| message.starts_with(sentence);
+    if says("Your credit balance is too low to access the Anthropic API") {
+        Some(FailureClass::NoBalance)
+    } else if says("You have reached your specified API usage limits")
+        || says("You have reached your specified workspace API usage limits")
+    {
+        Some(FailureClass::QuotaSpent)
     } else {
         None
     }
@@ -907,6 +930,50 @@ mod tests {
                 wait_helps: matches!(class, RateLimited | Overloaded),
             };
             assert_eq!(refused(status, body).failure(), expected, "{status} {body}");
+        }
+    }
+
+    /// Anthropic's replies, as its API sends them. Only its own sentence at the
+    /// start of its own error says that the account is spent.
+    #[test]
+    fn an_anthropic_400_for_a_spent_account_is_no_bad_request() {
+        let reply = |message: &str| json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}, "request_id": "req_fixture"});
+        let credit = "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.";
+        let limit = "You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.";
+        let workspace = "You have reached your specified workspace API usage limits. You will regain access on 2027-01-01 at 00:00 UTC.";
+        for (message, class) in [
+            (credit, NoBalance),
+            (limit, QuotaSpent),
+            (workspace, QuotaSpent),
+        ] {
+            assert_failure(400, reply(message), class, false);
+            assert!(refused(400, reply(message)).is_retryable_availability());
+
+            // The same words from anywhere else are an ordinary bad request.
+            let quoted = format!("messages.0.content: unexpected value: {message}");
+            let mut other_type = reply(message);
+            other_type["error"]["type"] = json!("not_found_error");
+            for (status, body) in [
+                (400, reply(&quoted)),
+                (400, other_type),
+                (400, json!({"error": {"message": message}})),
+                (400, json!(message)),
+                (413, reply(message)),
+            ] {
+                assert_eq!(
+                    refused(status, &body).failure().class,
+                    BadRequest,
+                    "{status} {body}"
+                );
+            }
+        }
+        for message in [
+            "max_tokens: Field required",
+            "prompt is too long: 1000001 tokens > 1000000 maximum",
+            "messages.1.content.0.text: my credit balance is too low",
+            "",
+        ] {
+            assert_failure(400, reply(message), BadRequest, false);
         }
     }
 

@@ -1,22 +1,33 @@
+pub mod activity_pills;
 pub mod adapter;
 pub mod domain;
+pub mod floor_body;
 pub mod inspector;
 pub mod layout;
 pub mod reducer;
 pub mod replay;
 pub mod scene;
+pub mod semantic_list;
+pub mod shelf;
 
 use leptos::prelude::*;
 
 use crate::daemon::Daemon;
 use adapter::ObservatoryClient;
 use domain::IntegrityState;
-use inspector::{ExecutionInspector, SemanticExecutionList};
+use floor_body::{
+    connection_details, floor_body, replay_disabled, FloorBody, DEGRADED_BANNER,
+    REQUEST_FRESH_SNAPSHOT, UNABLE_TO_CONNECT,
+};
+use inspector::ExecutionInspector;
 use scene::FloorScene;
+use semantic_list::SemanticExecutionList;
+use shelf::{attention_shelf, dismiss_attention, AttentionShelf};
 
 #[component]
 pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
     let client = ObservatoryClient::new();
+    let shelf = Memo::new(move |_| attention_shelf(&client.state.get().attention));
     let selected = RwSignal::new(None::<String>);
     let semantic_view = RwSignal::new(forced_colors_active());
     let replay = RwSignal::new(false);
@@ -107,36 +118,82 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 </div>
             </header>
 
-            <Show when=move || !client.state.get().attention.is_empty()>
-                <section class="ocean-floor__attention" aria-label="Needs attention">
-                    <strong>"Needs attention"</strong>
-                    <div class="ocean-floor__attention-items">
-                        <For
-                            each=move || client.state.get().attention
-                            key=|item| format!("{}:{}", item.execution_id, item.reason)
-                            children=move |item| {
-                                let execution_id = item.execution_id.clone();
-                                view! {
-                                    <button
-                                        type="button"
-                                        class=format!("ocean-floor__attention-item is-{}", item.priority.label())
-                                        on:click=move |_| selected.set(Some(execution_id.clone()))
-                                    >
-                                        <span class="ocean-floor__priority-shape" aria-hidden="true"></span>
-                                        <span>{item.reason.replace('_', " ")}</span>
-                                    </button>
-                                }
-                            }
-                        />
+            <Show
+                when=move || floor_body(client.state.get().integrity) == FloorBody::Normal
+                fallback=move || view! {
+                    <div class="ocean-floor__unreachable" role="alert">
+                        <strong>{UNABLE_TO_CONNECT}</strong>
+                        <p>{move || connection_details(client.state.get().last_error.as_deref())}</p>
+                        <button type="button" on:click=move |_| refresh_or_resume()>"Retry"</button>
                     </div>
-                </section>
-            </Show>
+                }
+            >
+            <section class="ocean-floor__attention" aria-label="Needs attention">
+                <strong>"Needs attention"</strong>
+                <div class="ocean-floor__attention-items">
+                    <Show
+                        when=move || shelf.with(shelf_body) == ShelfBody::EmptyRow
+                        fallback=move || view! {
+                            <For
+                                each=move || shelf.with(|shelf| shelf.visible.clone())
+                                key=|item| format!("{}:{}", item.execution_id, item.reason)
+                                children=move |item| {
+                                    let execution_id = item.execution_id.clone();
+                                    let dismiss_id = item.execution_id.clone();
+                                    let dismiss_reason = item.reason.clone();
+                                    let dismiss_label = format!("Dismiss {}", item.reason.replace('_', " "));
+                                    view! {
+                                        <span class="ocean-floor__attention-entry">
+                                            <button
+                                                type="button"
+                                                class=format!("ocean-floor__attention-item is-{}", item.priority.label())
+                                                on:click=move |_| selected.set(Some(execution_id.clone()))
+                                            >
+                                                <span class="ocean-floor__priority-shape" aria-hidden="true"></span>
+                                                <span>{item.reason.replace('_', " ")}</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="ocean-floor__attention-dismiss"
+                                                aria-label=dismiss_label
+                                                on:click=move |_| {
+                                                    client.state.update(|state| {
+                                                        dismiss_attention(
+                                                            &mut state.attention,
+                                                            &dismiss_id,
+                                                            &dismiss_reason,
+                                                        );
+                                                    });
+                                                }
+                                            >"✕"</button>
+                                        </span>
+                                    }
+                                }
+                            />
+                            <Show when=move || shelf.with(|shelf| shelf.hidden > 0)>
+                                <span class="ocean-floor__attention-more">
+                                    {move || shelf.with(AttentionShelf::more_label)}
+                                </span>
+                            </Show>
+                        }
+                    >
+                        <p class="ocean-floor__attention-empty">{shelf::EMPTY_SHELF_TEXT}</p>
+                    </Show>
+                </div>
+            </section>
 
             <Show when=move || client.state.get().integrity != IntegrityState::Live>
                 <div class="ocean-floor__integrity" role="status">
-                    <strong>{move || client.state.get().integrity.label()}</strong>
-                    <span>{move || client.state.get().last_error.unwrap_or_else(|| "Requesting a fresh snapshot.".into())}</span>
-                    <button type="button" on:click=move |_| refresh_or_resume()>"Refresh"</button>
+                    <strong>{DEGRADED_BANNER}</strong>
+                    <span>{move || {
+                        let state = client.state.get();
+                        format!(
+                            "{} · {}",
+                            state.integrity.label(),
+                            state.last_error.unwrap_or_else(|| "Requesting a fresh snapshot.".into())
+                        )
+                    }}</span>
+                    <button type="button" on:click=move |_| refresh_or_resume()>{REQUEST_FRESH_SNAPSHOT}</button>
                 </div>
             </Show>
 
@@ -176,6 +233,7 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 <button
                     type="button"
                     class:active=move || !replay.get()
+                    disabled=move || replay_disabled(client.state.get().integrity, !client.state.get().nodes.is_empty())
                     on:click=move |_| {
                         replay.set(false);
                         client.connect(base_url);
@@ -185,6 +243,7 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 <input
                     type="range"
                     aria-label="Replay cursor"
+                    disabled=move || replay_disabled(client.state.get().integrity, !client.state.get().nodes.is_empty())
                     min=move || client.state.get().earliest_cursor.to_string()
                     max=move || replay_max.get().max(client.state.get().cursor).to_string()
                     prop:value=move || client.state.get().cursor.to_string()
@@ -198,6 +257,7 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 <output>{move || client.state.get().cursor}</output>
                 <button type="button" on:click=move |_| refresh_or_resume()>"Refresh"</button>
             </footer>
+            </Show>
 
             <Show when=move || client.loading.get() && client.state.get().nodes.is_empty()>
                 <div class="ocean-floor__loading" role="status">
@@ -206,6 +266,25 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 </div>
             </Show>
         </section>
+    }
+}
+
+/// Which body the attention shelf shows (reducer contract §4.3/§7.1): the
+/// empty-state row, or the at most ten visible items with their dismiss
+/// controls and `+N more` aggregate. The `<Show>` in [`OceanFloor`] renders
+/// [`ShelfBody::EmptyRow`] as its children and the item list as its fallback,
+/// so the empty row appears only when no item needs attention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShelfBody {
+    EmptyRow,
+    Items,
+}
+
+fn shelf_body(shelf: &AttentionShelf) -> ShelfBody {
+    if shelf.is_empty() {
+        ShelfBody::EmptyRow
+    } else {
+        ShelfBody::Items
     }
 }
 
@@ -250,8 +329,42 @@ fn forced_colors_active() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::domain::{ExecutionPhase, ExecutionState, ObservatoryState, TruthProvenance};
+    use super::domain::{
+        AttentionItem, AttentionPriority, ExecutionPhase, ExecutionState, ObservatoryState,
+        TruthProvenance,
+    };
     use super::next_zoom;
+    use super::shelf::attention_shelf;
+    use super::{shelf_body, ShelfBody};
+
+    fn attention_item(id: &str) -> AttentionItem {
+        AttentionItem {
+            execution_id: id.into(),
+            priority: AttentionPriority::High,
+            reason: "permission_waiting".into(),
+            occurred_at: "2026-12-31T00:00:00Z".into(),
+            dismissed: false,
+            interrupted: false,
+        }
+    }
+
+    #[test]
+    fn attention_items_list_instead_of_the_empty_row() {
+        let shelf = attention_shelf(&[attention_item("exec-1")]);
+        assert_eq!(shelf_body(&shelf), ShelfBody::Items);
+    }
+
+    #[test]
+    fn an_empty_shelf_shows_the_empty_row() {
+        assert_eq!(shelf_body(&attention_shelf(&[])), ShelfBody::EmptyRow);
+    }
+
+    #[test]
+    fn dismissing_the_only_item_returns_the_empty_row() {
+        let mut only = attention_item("exec-1");
+        only.dismissed = true;
+        assert_eq!(shelf_body(&attention_shelf(&[only])), ShelfBody::EmptyRow);
+    }
 
     #[test]
     fn active_counts_are_truthful_and_terminal_aware() {
@@ -275,6 +388,7 @@ mod tests {
                     permission_waiting: false,
                     permission_reason: None,
                     model_alias: None,
+                    model_rerouted_to: None,
                     floor_slot: 0,
                     started_at: "2026-07-17T00:00:00Z".into(),
                     last_cursor: 1,

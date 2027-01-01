@@ -213,6 +213,16 @@ pub fn finish_replay(mut state: ObservatoryState, target: Cursor) -> Observatory
     state
 }
 
+/// Shown when the daemon has no Observatory (reducer contract §7.4).
+pub const UNSUPPORTED_MESSAGE: &str = "Observatory is not available in this daemon version. Upgrade to ocean-daemon 0.x+ or enable the observatory feature.";
+
+/// Error codes a daemon uses to say the observatory feature is off.
+const FEATURE_OFF_CODES: [&str; 3] = [
+    "observatory_disabled",
+    "observatory_unavailable",
+    "feature_disabled",
+];
+
 /// Why an Observatory request did not produce state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchError {
@@ -224,6 +234,9 @@ pub enum FetchError {
     /// The replay route cannot serve this range (pruned, unsupported, bad
     /// range). The daemon is reachable; history is not.
     ReplayUnavailable(String),
+    /// The snapshot route is missing, or the daemon reports the observatory
+    /// feature off. The daemon is reachable; retrying cannot help.
+    Unsupported,
     /// Any other non-2xx answer.
     Http { status: u16, message: String },
     /// A 2xx body this client could not decode.
@@ -237,8 +250,14 @@ impl FetchError {
             Self::NotHistorical(message) | Self::ReplayUnavailable(message) => {
                 format!("Historical replay unavailable: {message}")
             }
+            Self::Unsupported => UNSUPPORTED_MESSAGE.to_owned(),
             Self::Http { status, message } => format!("daemon answered {status}: {message}"),
         }
+    }
+
+    /// True when the daemon has no Observatory (reducer contract §7.4).
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, Self::Unsupported)
     }
 
     /// True when the daemon is reachable and only history is missing.
@@ -282,6 +301,9 @@ pub fn classify_http_error(status: u16, body: &str, replay: bool) -> FetchError 
         };
         return FetchError::NotHistorical(message);
     }
+    if !replay && (matches!(status, 404 | 405 | 501) || FEATURE_OFF_CODES.contains(&code)) {
+        return FetchError::Unsupported;
+    }
     if replay && matches!(status, 400 | 404 | 405 | 409 | 410 | 501) {
         let message = if message.is_empty() {
             format!("replay route answered {status}")
@@ -297,7 +319,10 @@ pub fn classify_http_error(status: u16, body: &str, replay: bool) -> FetchError 
 /// is actually lost; a replay-unavailable answer never reads as a disconnect.
 pub fn apply_fetch_error(state: &mut ObservatoryState, error: &FetchError) -> bool {
     state.last_error = Some(error.message());
-    if error.is_replay_unavailable() {
+    if error.is_unsupported() {
+        state.integrity = IntegrityState::Unsupported;
+        false
+    } else if error.is_replay_unavailable() {
         state.integrity = IntegrityState::ReplayUnavailable;
         false
     } else {
@@ -573,5 +598,37 @@ mod tests {
             &FetchError::Network("snapshot unavailable".into())
         ));
         assert_eq!(state.integrity, IntegrityState::Disconnected);
+    }
+
+    #[test]
+    fn missing_snapshot_route_is_unsupported_not_a_disconnect() {
+        for status in [404, 405, 501] {
+            let error = classify_http_error(status, "", false);
+            assert_eq!(error, FetchError::Unsupported, "status {status}");
+            let mut state = ObservatoryState::default();
+            assert!(!apply_fetch_error(&mut state, &error));
+            assert_eq!(state.integrity, IntegrityState::Unsupported);
+            assert_eq!(state.last_error.as_deref(), Some(UNSUPPORTED_MESSAGE));
+        }
+        let feature_off = classify_http_error(
+            503,
+            r#"{"error":"observatory_disabled","message":"off"}"#,
+            false,
+        );
+        assert_eq!(feature_off, FetchError::Unsupported);
+        assert!(
+            UNSUPPORTED_MESSAGE.starts_with("Observatory is not available in this daemon version")
+        );
+    }
+
+    #[test]
+    fn real_failures_on_the_snapshot_route_still_disconnect() {
+        let store_down = classify_http_error(503, r#"{"error":"store_unavailable"}"#, false);
+        assert!(matches!(store_down, FetchError::Http { status: 503, .. }));
+        let mut state = ObservatoryState::default();
+        assert!(apply_fetch_error(&mut state, &store_down));
+        assert_eq!(state.integrity, IntegrityState::Disconnected);
+        // A missing replay route stays "replay unavailable".
+        assert!(classify_http_error(404, "", true).is_replay_unavailable());
     }
 }

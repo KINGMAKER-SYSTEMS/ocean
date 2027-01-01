@@ -200,6 +200,28 @@
   box-shadow: var(--elev-1);
 }
 
+.ocean-floor__attention-entry {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.ocean-floor__attention-dismiss {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  color: var(--fg-3);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.ocean-floor__attention-dismiss:hover,
+.ocean-floor__attention-dismiss:focus-visible {
+  color: var(--fg-2);
+}
+
 .ocean-floor__priority-shape {
   width: 8px;
   height: 8px;
@@ -597,7 +619,7 @@
 
 .ocean-floor__execution-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 11px;
   width: 100%;
@@ -621,6 +643,31 @@
   height: 8px;
   background: var(--warn);
   border-radius: var(--radius-pill);
+}
+
+.ocean-floor__activity-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.ocean-floor__activity-pills:empty {
+  display: none;
+}
+
+.ocean-floor__pill {
+  overflow: hidden;
+  max-width: 160px;
+  padding: 2px 7px;
+  color: var(--fg-2);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ocean-floor__lamp.is-complete {
@@ -791,11 +838,59 @@
   }
 }
 
+/* Forced colors (reducer contract §9.4): the scene gives way to the semantic
+   list, meaning travels as text and borders instead of color tints, and the
+   selected execution row takes the system Highlight pair. */
 @media (forced-colors: active) {
   .ocean-floor__canvas,
   .ocean-floor__proxies,
   .ocean-floor__scene-tools {
     display: none;
+  }
+
+  .ocean-floor__attention-item {
+    background: Canvas;
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+
+  .ocean-floor__priority-shape {
+    forced-colors-adjust: none;
+  }
+
+  .ocean-floor__attention-item.is-critical::before {
+    content: "Critical";
+  }
+
+  .ocean-floor__attention-item.is-high::before {
+    content: "High";
+  }
+
+  .ocean-floor__attention-item.is-medium::before {
+    content: "Medium";
+  }
+
+  .ocean-floor__attention-item.is-low::before {
+    content: "Low";
+  }
+
+  .ocean-floor__attention-item.is-info::before {
+    content: "Info";
+  }
+
+  .ocean-floor__phase,
+  .ocean-floor__phase-label {
+    background: Canvas;
+    border: 1px solid CanvasText;
+  }
+
+  .ocean-floor__execution-row.is-selected {
+    color: HighlightText;
+    background: Highlight;
+  }
+
+  .ocean-floor__execution-row.is-selected * {
+    color: HighlightText;
   }
 }
 
@@ -984,4 +1079,52 @@
   max-width: 100%;
   margin: 0 auto;
   aspect-ratio: 9 / 16;
+}
+
+.ocean-floor__attention-more {
+    flex: none;
+    color: var(--fg-3);
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.ocean-floor__attention-empty {
+    margin: 0;
+    color: var(--fg-3);
+    font-size: 12px;
+}
+
+.ocean-floor__execution-list > li {
+  padding-left: calc(var(--ocean-floor-depth, 0) * 22px);
+}
+
+.ocean-floor__completed,
+.ocean-floor__aggregate {
+  max-width: 880px;
+  margin: 8px auto 0;
+}
+
+.ocean-floor__completed > summary,
+.ocean-floor__aggregate > summary {
+  padding: 7px 10px;
+  color: var(--fg-3);
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ocean-floor__aggregate-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0 10px;
+  list-style: none;
+}
+
+.ocean-floor__aggregate-list > li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--fg-3);
+  font-size: 12px;
 }

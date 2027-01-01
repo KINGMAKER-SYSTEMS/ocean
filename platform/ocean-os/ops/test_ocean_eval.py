@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 
 import ocean_eval as runner
@@ -471,9 +472,19 @@ class DaemonTurnMessageIdTest(unittest.TestCase):
     def test_each_turn_sends_a_fresh_message_id_and_a_repost_reuses_it(self):
         with tempfile.TemporaryDirectory() as scratch:
             first = self.post(Path(scratch) / "turn")["message_id"]
-            self.assertTrue(first)
+            self.assertEqual(str(uuid.UUID(first)), first)
             self.assertEqual(self.post(Path(scratch) / "turn")["message_id"], first)
             self.assertNotEqual(self.post(Path(scratch) / "readback")["message_id"], first)
+
+    def test_a_stored_eval_id_is_replaced_with_a_uuid(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch) / "turn"
+            folder.mkdir()
+            (folder / "message_id").write_text("eval-" + "a" * 32)
+            sent = self.post(folder)["message_id"]
+            uuid.UUID(sent)
+            self.assertEqual((folder / "message_id").read_text(), sent)
+            self.assertEqual(self.post(folder)["message_id"], sent)
 
 
 class ComputerUseTasksTest(unittest.TestCase):
@@ -656,8 +667,11 @@ class ComputerUseScoreTest(unittest.TestCase):
         }
         return {**base, **fields}
 
-    def result(self, name, passed, steps, seconds, failure_class):
-        return {"id": name, "passed": passed, "steps": steps, "seconds": seconds, "failure_class": failure_class}
+    def result(self, name, passed, steps, seconds, failure_class, grep_calls=0, shell_searches=0):
+        return {
+            "id": name, "passed": passed, "steps": steps, "seconds": seconds, "failure_class": failure_class,
+            "grep_calls": grep_calls, "shell_searches": shell_searches,
+        }
 
     def test_class_names_are_fixed(self):
         self.assertEqual(runner.FAILURE_CLASSES, (
@@ -737,14 +751,15 @@ class ComputerUseScoreTest(unittest.TestCase):
 
     def test_render_table_exact(self):
         results = [
-            self.result("browser-01", True, 4, 12.34, "none"),
-            self.result("file-02", False, 15, 60.0, "step_budget_hit"),
+            self.result("browser-01", True, 4, 12.34, "none", 3, 0),
+            self.result("file-02", False, 15, 60.0, "step_budget_hit", 0, 1),
         ]
         expected = (
-            "id          result  steps  seconds  class\n"
-            "browser-01  pass    4      12.3     none\n"
-            "file-02     fail    15     60.0     step_budget_hit\n"
+            "id          result  steps  grep_calls  shell_searches  seconds  class\n"
+            "browser-01  pass    4      3           0               12.3     none\n"
+            "file-02     fail    15     0           1               60.0     step_budget_hit\n"
             "passed 1/2  success_rate 50.0%  avg_steps 9.50\n"
+            "search_engine native  grep_calls 3 (avg 1.50)  shell_searches 1 (avg 0.50)\n"
             "wrong_click: 0\n"
             "target_not_visible: 0\n"
             "stalled: 0\n"
@@ -753,11 +768,28 @@ class ComputerUseScoreTest(unittest.TestCase):
             "check_failed: 0\n"
             "none: 1\n"
         )
-        self.assertEqual(runner.render_table(runner.summarize(results), results), expected)
+        self.assertEqual(runner.render_table(runner.summarize(results, "native"), results), expected)
 
     def test_render_table_empty(self):
         text = runner.render_table(runner.summarize([]), [])
-        self.assertTrue(text.startswith("id  result  steps  seconds  class\npassed 0/0  success_rate 0.0%  avg_steps 0.00\n"))
+        self.assertTrue(text.startswith(
+            "id  result  steps  grep_calls  shell_searches  seconds  class\n"
+            "passed 0/0  success_rate 0.0%  avg_steps 0.00\n"
+            "search_engine default  grep_calls 0 (avg 0.00)  shell_searches 0 (avg 0.00)\n"
+        ))
+
+    def test_summarize_totals_and_averages_of_searches(self):
+        summary = runner.summarize([
+            self.result("a", True, 1, 1.0, "none", 2, 1),
+            self.result("b", True, 1, 1.0, "none", 1, 0),
+            self.result("c", True, 1, 1.0, "none", 0, 0),
+        ], "classic")
+        self.assertEqual((summary["grep_calls"], summary["shell_searches"]), (3, 1))
+        self.assertEqual((summary["avg_grep_calls"], summary["avg_shell_searches"]), (1.0, 0.33))
+        self.assertEqual(summary["search_engine"], "classic")
+        self.assertEqual(runner.result_row({
+            "id": "x", "steps": 1, "seconds": 1.0, "check_passed": True, "grep_calls": 2, "shell_searches": 1,
+        })["shell_searches"], 1)
 
 
 class ComputerUseCliTest(unittest.TestCase):
@@ -770,7 +802,7 @@ class ComputerUseCliTest(unittest.TestCase):
     def test_stub_prints_table_and_exits_zero(self):
         code, out, _err = self.invoke("--agent", "stub")
         self.assertEqual(code, 0)
-        self.assertEqual(out.splitlines()[0].split(), ["id", "result", "steps", "seconds", "class"])
+        self.assertEqual(out.splitlines()[0].split(), ["id", "result", "steps", "grep_calls", "shell_searches", "seconds", "class"])
         self.assertIn("success_rate", out)
         self.assertIn("avg_steps", out)
         for name in runner.FAILURE_CLASSES:
@@ -832,6 +864,41 @@ class ComputerUseCliTest(unittest.TestCase):
             runner.parse_page_state(trace["finished"]), {"url": "file:///p/about.html", "text": "About"},
         )
         self.assertIsNone(runner.parse_page_state([]))
+
+    def test_parse_trace_counts_grep_calls_and_shell_searches(self):
+        def call(name, **args):
+            return [
+                {"type": "tool_call_started", "call": {"id": str(len(calls)), "name": name, "args_json": args}},
+                {"type": "tool_call_finished", "call_id": str(len(calls)), "result": {"ok": True, "output": ""}},
+            ]
+        calls = []
+        for name, args in [
+            ("bash", {"command": "rg foo | head"}),
+            ("grep", {"pattern": "foo"}),
+            ("bash", {"command": "cd src && git -C . grep -n foo"}),
+            ("bash", {"command": "cat a.txt | sort && find . -name '*.rs'"}),
+            ("bash", {"command": "ls -la; echo 'rg is | grep'"}),
+            ("bash", {"command": "FOO=1 xargs -n1 ag foo"}),
+            ("bash", {"command": "git status && git log"}),
+            ("read_file", {"command": "grep foo"}),
+        ]:
+            calls.extend(call(name, **args))
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "trace.jsonl"
+            path.write_text("".join(json.dumps(event) + "\n" for event in calls))
+            trace = runner.parse_trace(path)
+        self.assertEqual((trace["grep_calls"], trace["shell_searches"]), (1, 4))
+
+    def test_parse_trace_one_grep_and_one_rg_pipe(self):
+        events = [
+            {"type": "tool_call_started", "call": {"id": "a", "name": "bash", "args_json": {"command": "rg foo | head"}}},
+            {"type": "tool_call_started", "call": {"id": "b", "name": "grep", "args_json": {"pattern": "foo"}}},
+        ]
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "trace.jsonl"
+            path.write_text("".join(json.dumps(event) + "\n" for event in events))
+            trace = runner.parse_trace(path)
+        self.assertEqual((trace["shell_searches"], trace["grep_calls"]), (1, 1))
 
 
 if __name__ == "__main__":

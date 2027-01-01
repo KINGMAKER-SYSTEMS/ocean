@@ -22,6 +22,8 @@ use ocean_protocol::{
 };
 use ocean_providers::{ProviderConfig, ProviderEnv};
 
+use crate::tokens::{reported_usage, Asked};
+
 /// How long any single cheap-model turn is allowed to run before we give up on
 /// that agent (it just doesn't contribute its mark).
 const AGENT_TURN_TIMEOUT: Duration = Duration::from_secs(45);
@@ -152,6 +154,16 @@ impl ModelHandle {
     /// assistant's text. Best-effort — returns `None` on any error, timeout, or
     /// missing credential, so a downed worker never breaks the council.
     pub async fn ask(&self, system: &str, user: &str) -> Option<String> {
+        self.ask_counted(system, user)
+            .await
+            .map(|asked| asked.text)
+            .filter(|text| !text.is_empty())
+    }
+
+    /// [`ask`](Self::ask) that also returns the usage the provider reported. An
+    /// answer without text comes back as `Some` with empty `text` only when the
+    /// provider reported usage for it, so the caller can count the call.
+    pub async fn ask_counted(&self, system: &str, user: &str) -> Option<Asked> {
         if self.api_key.is_none() {
             tracing::warn!(alias = %self.alias, "no credential for model; skipping agent");
             return None;
@@ -166,13 +178,17 @@ impl ModelHandle {
         };
         let fut = run_once(&self.model, ctx, self.options());
         match tokio::time::timeout(AGENT_TURN_TIMEOUT, fut).await {
-            Ok(Ok(text)) => {
+            Ok(Ok((text, reported))) => {
                 let text = text.trim().to_string();
                 if text.is_empty() {
                     tracing::warn!(alias = %self.alias, "agent answered without text");
-                    None
+                    // The provider billed the call; keep its usage, empty text.
+                    reported.map(|reported| Asked {
+                        text,
+                        reported: Some(reported),
+                    })
                 } else {
-                    Some(text)
+                    Some(Asked { text, reported })
                 }
             }
             Ok(Err(e)) => {
@@ -187,17 +203,24 @@ impl ModelHandle {
     }
 }
 
-/// Drive `stream_simple` to completion and collect the assistant text.
-async fn run_once(model: &Model, ctx: Context, options: StreamOptions) -> anyhow::Result<String> {
+/// Drive `stream_simple` to completion and collect the assistant text and the
+/// usage the terminal message reported.
+async fn run_once(
+    model: &Model,
+    ctx: Context,
+    options: StreamOptions,
+) -> anyhow::Result<(String, Option<(u64, u64)>)> {
     let mut stream = stream_simple(model, &ctx, &options)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let mut buf = String::new();
+    let mut reported = None;
     while let Some(ev) = stream.next().await {
         match ev.map_err(|e| anyhow::anyhow!("{e}"))? {
             AssistantMessageEvent::TextDelta { delta, .. } => buf.push_str(&delta),
             AssistantMessageEvent::Done { message, .. } => {
+                reported = reported_usage(&message.usage);
                 // Prefer the terminal message's text if deltas were sparse.
                 if buf.trim().is_empty() {
                     for c in &message.content {
@@ -217,7 +240,7 @@ async fn run_once(model: &Model, ctx: Context, options: StreamOptions) -> anyhow
             _ => {}
         }
     }
-    Ok(buf)
+    Ok((buf, reported))
 }
 
 #[cfg(test)]

@@ -44,7 +44,7 @@ use agent_client_protocol::schema::{
 use agent_client_protocol::{Agent, Client, ConnectionTo, Dispatch, Result as AcpResult, Stdio};
 use anyhow::Context;
 use clap::Parser;
-use ocean_agent_sdk::ThinkingLevel;
+use ocean_agent_sdk::{AgentTurnId, ThinkingLevel};
 use ocean_core::{
     always_allow, permission_answer, permission_card, OceanEvent, PermissionDecision,
     PermissionDetail,
@@ -822,6 +822,11 @@ async fn run_turn(
     // /v1/events, so a localhost page that sniffs the permission_id off the SSE
     // can't approve this turn's gated tools.
     let decision_token = ocean_core::mint_decision_token();
+    // #2791: the id of this prompt. It rides the turn body as `message_id`, is
+    // the id of the turn the daemon starts for it, and is sent again unchanged
+    // when the same prompt is submitted once more, so the daemon answers with
+    // the first turn and never runs the prompt twice.
+    let message_id = AgentTurnId::new_v4();
     spawn_permission_bridge(
         client,
         conn,
@@ -836,23 +841,33 @@ async fn run_turn(
     // can block without wedging us: we keep reading the agent stream (to learn
     // the turn id) and the bridge keeps servicing permission prompts, which is
     // what releases the daemon's block and lets `submit_turn` finally return.
-    let mut submit_handle = {
+    // #2838: the submit is a closure so a transport error before the turn started can
+    // send the same prompt again, under the same `message_id` and decision token.
+    let submit = {
         let client = client.clone();
         let known_daemon_id = known_daemon_id.clone();
         let decision_token = decision_token.clone();
-        Some(tokio::spawn(async move {
-            client
-                .submit_turn(
-                    prompt,
-                    cwd,
-                    known_daemon_id,
-                    model_id,
-                    thinking_level,
-                    Some(decision_token),
-                )
-                .await
-        }))
+        move || {
+            let (client, prompt, cwd) = (client.clone(), prompt.clone(), cwd.clone());
+            let (known_daemon_id, model_id) = (known_daemon_id.clone(), model_id.clone());
+            let decision_token = decision_token.clone();
+            tokio::spawn(async move {
+                client
+                    .submit_turn(
+                        prompt,
+                        cwd,
+                        known_daemon_id,
+                        model_id,
+                        thinking_level,
+                        message_id,
+                        Some(decision_token),
+                    )
+                    .await
+            })
+        }
     };
+    let mut submit_handle = Some(submit());
+    let mut resent = false;
 
     // ACP notifications are tagged with the ACP session id Zed knows; SSE
     // filtering uses the daemon's id the events actually carry.
@@ -897,6 +912,28 @@ async fn run_turn(
                     // turn_id), this is the NORMAL completion of a long/gated
                     // turn — keep pumping the stream for its `TurnFinished`.
                     Ok(Ok(resp)) => {
+                        if turn_id.is_none() && resent && resp.ok && resp.error.is_none() {
+                            // The sent-again prompt got the answer of its first turn,
+                            // whose `TurnStarted` this stream never carried. Bind to it.
+                            use ocean_agent_sdk::AgentTurnStatus::{Queued, Running};
+                            if !matches!(resp.status, Queued | Running) {
+                                return Ok(stop_reason_for(&resp.status));
+                            }
+                            let seen_turn = resp.turn_id.0.to_string();
+                            if daemon_session_id.is_none() {
+                                let seen_session = resp.session_id.0.to_string();
+                                if !sessions.try_claim_daemon_id(acp_session_id, &seen_session) {
+                                    anyhow::bail!("daemon session already belongs to another chat");
+                                }
+                                daemon_session_id = Some(seen_session);
+                            }
+                            turn_id = Some(seen_turn.clone());
+                            sessions.set_active_request(acp_session_id, seen_turn.clone());
+                            if let Some(tx) = request_id_tx.take() {
+                                let _ = tx.send(seen_turn);
+                            }
+                            continue;
+                        }
                         if turn_id.is_none() {
                             // No turn ever started → a synchronous rejection.
                             // Surface it instead of waiting on a phantom event.
@@ -909,6 +946,15 @@ async fn run_turn(
                     }
                     Ok(Err(err)) => {
                         if turn_id.is_none() {
+                            // The answer may have been lost after the daemon took the
+                            // prompt: send it once more under the same id, and the daemon
+                            // answers with the first turn. A refusal is not resent.
+                            if !resent && DaemonClient::is_transport_error(&err) {
+                                resent = true;
+                                tracing::warn!(%acp_session_id, "submit_turn lost to a transport error before the turn started; sending the prompt again");
+                                submit_handle = Some(submit());
+                                continue;
+                            }
                             return Err(err.context("submit turn"));
                         }
                         // The turn started but the HTTP request errored out
@@ -1534,6 +1580,7 @@ mod tests {
                 None,
                 sessions.model_id("editor"),
                 thinking_level_from_meta(&req),
+                AgentTurnId::new_v4(),
                 None,
             )
             .await

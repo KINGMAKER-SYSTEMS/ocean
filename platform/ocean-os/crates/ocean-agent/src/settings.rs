@@ -27,10 +27,10 @@ use toml_edit::{
 
 use crate::{
     config::{
-        AlertsSection, BrowserSection, CodeSection, CopiesSection, DaemonConfig,
-        DeleteGuardSection, GithubSection, McpSection, NativeCliSection, OffshoreSection,
-        ProjectCompatibility, ProjectMcpApproval, ProjectRoots, StorageSection, TitlesSection,
-        VoiceSection, VoiceSttConfig, VoiceTtsConfig, WallsSection, WebSearchConfig,
+        resolve_role_aliases, AlertsSection, BrowserSection, CodeSection, CopiesSection,
+        DaemonConfig, DeleteGuardSection, GithubSection, McpSection, NativeCliSection,
+        OffshoreSection, ProjectCompatibility, ProjectMcpApproval, ProjectRoots, StorageSection,
+        TitlesSection, VoiceSection, VoiceSttConfig, VoiceTtsConfig, WallsSection, WebSearchConfig,
     },
     durable,
     project_mcp::MAX_SERVERS,
@@ -337,10 +337,12 @@ impl<'d> Reader<'d> {
             );
             Ok(())
         };
+        let (roles, role_thinking) = resolve_role_aliases(&self.map("roles"));
         DaemonConfig {
             hooks: HooksConfig::from(HookEvent::ALL.map(|event| (event, self.hooks(event)))),
             voice: self.voice(),
-            roles: self.map("roles"),
+            roles,
+            role_thinking,
             provider_round_timeout_secs: self.map("provider_round_timeout_secs"),
             provider_retry: self.map("provider_retry"),
             offshore: self.table("offshore", OffshoreSection::validate),

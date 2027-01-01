@@ -116,7 +116,7 @@ mod room_message_ids;
 mod room_profile;
 mod room_resources;
 mod room_retirement;
-mod session_messages;
+pub mod session_messages;
 pub mod snapshot;
 pub mod storage;
 mod usage;

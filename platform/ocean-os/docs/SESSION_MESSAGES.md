@@ -51,7 +51,7 @@ gate of either.
   chat waited for. Nobody wrote its message. See [Wakes](#wakes).
 - **Helper**: a session that works on another session's task. See [Helpers](#helpers).
 - **Question**: a message from a task to whoever gave it. See [Questions](#questions).
-- **Note** (`planned`): a message that expects nothing back. The receiver reads it
+- **Note** (`built`): a message that expects nothing back. The receiver reads it
   between two tool calls or with its next turn. A note never starts a turn.
 - **Open**: a message is open while a task beneath it has not ended, its question has no
   answer, or its session is still to be woken for a result.
@@ -81,7 +81,7 @@ whoever was told that a turn started finds its message again after a power cut.
 | `result` | The text and how the turn ended. Of a question, the answer | `built` |
 | `body` | The request, only while Ocean may still run it, and what is known about its last wait. Of a question, its text while it is open | `built` |
 | `cancel_ms` | When it was first asked to stop, by somebody or by its deadline | `built` |
-| `kind` | `task`, `job` or `question`. A row of the kind `asked` tells a session of a question, and no call lists it. Notes come later | `built` |
+| `kind` | `task`, `job`, `question` or `note`. A row of the kind `asked` tells a session of a question, and a `note` tells it something and expects nothing back (`done`, no `reply`, read when `started_ms` is set, deleted after 7 days unread). No call lists them | `built` |
 | `from_session` | The session that sent it, filled in by Ocean and never by the sender | `built` |
 | `from_turn` | The turn that sent it | `built` |
 | `parent_id` | The message that the sender was working on | `built` |
@@ -124,7 +124,7 @@ has the full contract of what is `built`.
 | --- | --- | --- |
 | `POST /v1/agent/turns` | With a `message_id` it saves the message and starts its turn. The same request again starts nothing | `built` |
 | `GET /v1/messages/{id}` | Tells the state, the result and pending permissions. It can wait until something changes | `built` |
-| `GET /v1/messages` | Lists the newest messages, of one session or in one state if asked. Jobs have a list of their own | `built` |
+| `GET /v1/messages` | Lists the newest messages, of one session, in one state, or with `origin` of one whole chain: the first message and all beneath it, in the same row shape and under the same limit. Jobs have a list of their own | `built` |
 | `POST /v1/requests/{id}/cancel` | Stops a turn, by its id or that of its message, and with it everything that its session has running or waiting, except for jobs. While no turn of a message runs, it ends the wait for a provider, and what the message has sent goes on. The same call again changes nothing. Any other message without a turn it stops like the next call | `built` |
 | `POST /v1/requests/{id}/start` | Lets a message go on now that waits for a provider, with another model if `model_id` names one | `built` |
 | `POST /v1/messages/{id}/cancel` | Stops a message and everything beneath it. It answers with the message, and changes nothing when that has ended | `built` |
@@ -141,15 +141,13 @@ slow down. The Surface proxy does not forward `/v1/messages`, and it is closed t
 `rev`. `GET /v1/running` lists all open tasks of helpers in `helpers`, for the terminal
 and the web app, which show one line for each below the chat that sent it.
 
-Also `planned`: `GET /v1/messages?origin=<id>` for one whole chain.
-
 ## Tools for agents
 
 | Tool | What it does | Status |
 | --- | --- | --- |
 | `session_send` | Gives a task to a new helper, which is a folder agent, or to one that the session already has | `built` |
 | `session_send` with `reply_to` | Answers a question of one of its helpers | `built` |
-| `session_send` with `note` | Leaves a note | `planned` |
+| `session_send` with `note` | Leaves a note | `built` |
 | `session_list` | Shows who gave the session its task, its helpers with their states and questions, and results that have not reached it yet | `built` |
 | `session_ask` | Asks whoever gave the task. The turn ends with it | `built` |
 | `session_cancel` | Stops a task that the session sent, with everything beneath it | `built` |
@@ -594,7 +592,7 @@ uses up no wake.
 | Tasks go down only, to a new helper or to one of the sender's own | `built` |
 | Questions go up only. So two sessions can never wait for each other | `built` |
 | Only the session that gave a task can answer its question with a tool. Over HTTP it can be anybody who may use the daemon | `built` |
-| Any other session can only be sent a note, and a person approves each one, even where Ocean skips ordinary prompts | `planned` |
+| Any other session can only be sent a note, and a person approves each one, even where Ocean skips ordinary prompts | `built` |
 | The tools exist only where a person is present: for `tui`, `surface-web`, `surface-tauri`, `surface-extension` and `acp-zed`, and for helpers. A named agent gets only those that it lists | `built` |
 | A helper gets only tools that its agent and its sender both have. This is saved with the task and holds for its first turn, a resume, every wake and every later task | `built` |
 | It also gets `session_ask` if its agent lists it, whatever its sender has | `built` |
@@ -626,7 +624,7 @@ guesses.
 | Wakes in a row without a message from anybody | 20 | `built` |
 | Time to answer a question | 24 h | `built` |
 | Time for a queued room mention | 1 h | `planned` |
-| Time for a note to be read | 7 days | `planned` |
+| Time for a note to be read | 7 days | `built` |
 
 ## When things go wrong
 
@@ -654,8 +652,8 @@ guesses.
 | A queued message cannot start because the table cannot be written | It stays queued, and Ocean tries again after 1 to 60 seconds | `built` |
 | A helper hangs | Its time runs out, and its sender is told | `built` |
 | A task ends without a turn, or its deadline stops its turn | The session that sent it is told | `built` |
-| The same for a message that no session sent | It stands among what needs a person in `GET /v1/running` | `planned` |
-| A person wants to undo a turn while messages are queued for its session | The undo goes before the next queued message | `planned` |
+| The same for a message that no session sent | It stands among what needs a person in `GET /v1/running`, as `failed` with its message id, for seven days and until a person has seen it | `built` |
+| A person wants to undo a turn while messages are queued for its session | The undo goes before the next queued message | `built` |
 | Ocean stops while a question is open or after its answer | Both are in the table. The next daemon wakes whoever has not read them yet | `built` |
 | Nobody answers a question | It is closed after its time, and the task goes on without | `built` |
 | A session sends new helpers at every wake | The chain stops at its limit, or the chat rests after its 20 wakes | `built` |
@@ -724,7 +722,11 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 
 | Part | What it does today | What becomes of it |
 | --- | --- | --- |
-| The check scripts of Surface, ACP, `ocean-heartbeat`, iMessage, Grok Bot | Send no id | Can send one, in no fixed order |
+| `ocean-heartbeat` | Sends no id | Can send one, in no fixed order |
+| The check scripts of Surface (`smoke.sh`, `capture-gauntlet-cli.sh`) | Send a fresh `message_id` with each turn, so the daemon can recover a lost answer instead of starting again | Done |
+| The iMessage bridge (`ocean-imessage`, [`TurnMessageID.swift`](../integrations/ocean-imessage/Sources/OceanIMessage/TurnMessageID.swift)) | Sends a `message_id` made from the iMessage guid with each turn, the same one again when a lost answer has it submit the turn once more, and the daemon answers with the first turn | Done |
+| Grok Bot ([`control.py`](../integrations/grokbot/control.py)) | Sends a `message_id` with each dispatch, stored with the job and sent again on a repeat, and the daemon answers with the first turn | Done |
+| The ACP bridge (`ocean-acp`, [`daemon.rs`](../crates/ocean-acp/src/daemon.rs)) | Sends a `message_id` with each prompt, the same one again when a lost answer has it submit the prompt once more, and the daemon answers with the first turn | Done |
 | `ocean_eval.py` (`daemon_turn`) | Sends a fresh `message_id` with each turn and repeats it when the same turn folder is posted again | Done |
 | Mentions from a shared room ([`persistent_rooms.rs`](../crates/ocean-daemon/src/persistent_rooms.rs)) | Wait in memory, so a restart or a refusal loses them | Saved together with the message that brought them |
 | Scheduled room wakes ([`room_agent_schedule.rs`](../crates/ocean-daemon/src/room_agent_schedule.rs)) | Start before the next time is saved, so a crash can repeat one | Stay as they are |

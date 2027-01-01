@@ -65,6 +65,8 @@ use super::{
     AppState,
 };
 
+mod notes;
+
 #[cfg(all(test, unix))]
 pub(crate) mod tests;
 
@@ -119,6 +121,11 @@ impl TurnMessage {
             message,
             is_over: false,
         })))
+    }
+
+    /// The id of the message now, or `None` where another task holds it.
+    fn try_id(&self) -> Option<Option<AgentTurnId>> {
+        self.0.try_lock().ok().map(|slot| slot.id())
     }
 
     /// Whoever saves something beneath the message holds this meanwhile.
@@ -243,7 +250,8 @@ fn description(turn: &SendingTurn, agents: &[String]) -> String {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaskArgs {
-    text: String,
+    text: Option<String>,
+    note: Option<String>,
     reply_to: Option<String>,
     agent: Option<String>,
     session_id: Option<String>,
@@ -265,10 +273,15 @@ struct Receiver {
 
 /// What one session writes to another.
 pub(crate) fn checked(text: &str) -> Result<String, String> {
+    checked_field("text", text)
+}
+
+/// The same for the argument `name`.
+fn checked_field(name: &str, text: &str) -> Result<String, String> {
     match text.trim() {
-        "" => Err("`text` is empty".into()),
+        "" => Err(format!("`{name}` is empty")),
         text if text.len() > TASK_BYTES => {
-            Err(format!("`text` can have at most {TASK_BYTES} bytes"))
+            Err(format!("`{name}` can have at most {TASK_BYTES} bytes"))
         }
         text => Ok(text.to_owned()),
     }
@@ -276,8 +289,17 @@ pub(crate) fn checked(text: &str) -> Result<String, String> {
 
 impl SendingTurn {
     async fn send(self: Arc<Self>, args: TaskArgs) -> Result<String, String> {
-        let text = checked(&args.text)?;
         let given = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
+        if let Some(note) = given(args.note.clone()) {
+            if given(args.text.clone()).is_some() {
+                return Err("give `text` or `note`, not both".into());
+            }
+            return self.note(args, &note).await;
+        }
+        let Some(text) = args.text.as_deref() else {
+            return Err("give `text`, or `note` with `session_id`".into());
+        };
+        let text = checked(text)?;
         if let Some(question) = given(args.reply_to) {
             return self.reply(&question, &text).await;
         }
@@ -858,19 +880,23 @@ impl AgentTool for SendTool {
         json!({
             "type": "object",
             "properties": {
-                "text": {"type": "string", "description": "The task, with all that the helper has to know and what it is to report. With `reply_to`, the answer."},
+                "text": {"type": "string", "description": "The task, with all that the helper has to know and what it is to report. With `reply_to`, the answer. Give this or `note`."},
+                "note": {"type": "string", "description": "A note for `session_id`: a helper of this chat, the session that gave this one its task, or any other session, which a person has to allow each time. It starts no turn and gets no answer. Give this or `text`."},
                 "reply_to": {"type": "string", "description": "The id of a question that a helper has asked. Then only `text` counts beside it."},
                 "agent": {"type": "string", "description": "The agent that is to be the helper. Leave it out with `session_id`."},
-                "session_id": {"type": "string", "description": "Another task for a helper that this chat already has. It still knows the earlier ones."},
+                "session_id": {"type": "string", "description": "Another task for a helper that this chat already has. It still knows the earlier ones. With `note`, the session that gets it."},
                 "cwd": {"type": "string", "description": "A folder inside this one, if the helper is to work there."},
                 "timeout_secs": {"type": "integer", "default": TASK_TIME.as_secs(), "maximum": LONGEST_TASK_TIME.as_secs(), "description": "After this time the helper is stopped."}
-            },
-            "required": ["text"]
+            }
         })
     }
     /// What the helper does is not the work of the call.
     fn writes_files(&self) -> bool {
         false
+    }
+    /// A note to a session that is neither a helper nor the sender waits for a person.
+    fn explicit_permission_preview(&self, args: &Value) -> Result<Option<Value>, String> {
+        Ok(self.turn.note_preview(args))
     }
     async fn execute(&self, _: &str, args: Value) -> Result<AgentToolResult, String> {
         let args = serde_json::from_value(args).map_err(|error| error.to_string())?;

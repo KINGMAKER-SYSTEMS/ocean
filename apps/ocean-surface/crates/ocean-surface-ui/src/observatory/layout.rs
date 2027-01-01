@@ -270,6 +270,7 @@ mod tests {
             permission_waiting: false,
             permission_reason: None,
             model_alias: None,
+            model_rerouted_to: None,
             floor_slot,
             started_at: started_at.into(),
             last_cursor: 1,

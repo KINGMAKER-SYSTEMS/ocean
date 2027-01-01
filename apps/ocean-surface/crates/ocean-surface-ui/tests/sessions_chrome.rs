@@ -80,12 +80,13 @@ fn island_mounts_in_header_on_every_host() {
     );
 }
 
-/// Exempt only the two documented native keyboard helpers, not layout code.
+/// Exempt only the documented native keyboard helpers, not layout code.
 fn app_rs_without_shortcut_seam() -> String {
     let mut src = app_rs();
     for name in [
         "should_handle_sessions_shortcut",
         "should_handle_recall_shortcut",
+        "should_handle_floor_shortcut",
     ] {
         let at = src.find(&format!("fn {name}")).expect("shortcut helper");
         let open = at + src[at..].find('{').unwrap();
