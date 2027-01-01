@@ -642,7 +642,7 @@ target.
   - A note (`session_send` with `note`) starts nothing. `TurnJobs::news` (`jobs/notes.rs`) hands the
     unread ones to the turn, between two tool calls and when its next turn begins, as `kind="note"`
     blocks, and marks them read; `clean_up_daily` deletes those unread for `NOTE_DAYS`.
-    A note to a session that is neither a helper nor the sender asks a person first: `SendTool::explicit_permission_preview` (`helpers/notes.rs::note_preview`) gives the runtime a preview, so `check_explicit` applies (one use, person only, asked in skip-all mode, denied where nobody can answer). A relationship that cannot be read asks.
+    A note to a session that is neither a helper nor the sender asks a person first: `SendTool::explicit_permission_preview` (`helpers/notes.rs::note_preview`) gives the runtime a preview, so `check_explicit` applies (one use, person only, asked in skip-all mode, denied where nobody can answer). A relationship that cannot be read asks. An id that no session on this daemon has (`AgentRuntime::session_detail_optional`) is refused with no question and no row; one whose session cannot be read asks, and is refused after an allow.
   Verify with `--bin ocean-daemon helpers::` and `--test helpers`, which kills real daemons.
 - `questions.rs` lets a task ask whoever gave it: `session_ask`, the answer by
   `session_send` with `reply_to` or `POST /v1/messages/{id}/answer`, and what both sides

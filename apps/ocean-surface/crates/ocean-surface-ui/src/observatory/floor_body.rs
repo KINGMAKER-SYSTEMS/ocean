@@ -6,6 +6,8 @@ use super::domain::IntegrityState;
 pub const UNABLE_TO_CONNECT: &str = "Unable to connect to Ocean Observatory.";
 const NO_DETAILS: &str = "The daemon did not answer.";
 const STATUS_PREFIX: &str = "daemon answered ";
+pub const DEGRADED_BANNER: &str = "Observatory data may be incomplete.";
+pub const REQUEST_FRESH_SNAPSHOT: &str = "Request fresh snapshot";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloorBody {
@@ -25,6 +27,15 @@ pub fn floor_body(integrity: IntegrityState) -> FloorBody {
         | IntegrityState::ReplayUnavailable
         | IntegrityState::Unsupported => FloorBody::Normal,
     }
+}
+
+/// Whether the replay controls are disabled (reducer contract §7.2, and
+/// §7.1's empty floor). Gap or Stale data may be incomplete, so a scrub would
+/// rebuild an untrustworthy past, and a floor without executions has nothing
+/// to scrub through. Historical and ReplayUnavailable stay scrubbable;
+/// Disconnected never reaches the footer.
+pub fn replay_disabled(integrity: IntegrityState, has_executions: bool) -> bool {
+    !has_executions || matches!(integrity, IntegrityState::Gap | IntegrityState::Stale)
 }
 
 /// The details line of the error card: the `last_error` text, with the HTTP
@@ -92,6 +103,30 @@ mod tests {
     #[test]
     fn unsupported_keeps_its_own_state_not_the_error_card() {
         assert_eq!(body(IntegrityState::Unsupported), FloorBody::Normal);
+    }
+
+    #[test]
+    fn degraded_banner_and_snapshot_button_copy_are_pinned() {
+        assert_eq!(DEGRADED_BANNER, "Observatory data may be incomplete.");
+        assert_eq!(REQUEST_FRESH_SNAPSHOT, "Request fresh snapshot");
+    }
+
+    #[test]
+    fn replay_is_disabled_in_gap_and_stale() {
+        assert!(replay_disabled(IntegrityState::Gap, true));
+        assert!(replay_disabled(IntegrityState::Stale, true));
+    }
+
+    #[test]
+    fn historical_and_replay_unavailable_stay_scrubbable() {
+        assert!(!replay_disabled(IntegrityState::Historical, true));
+        assert!(!replay_disabled(IntegrityState::ReplayUnavailable, true));
+    }
+
+    #[test]
+    fn an_empty_floor_disables_replay_even_live() {
+        assert!(replay_disabled(IntegrityState::Live, false));
+        assert!(replay_disabled(IntegrityState::Historical, false));
     }
 
     #[test]
