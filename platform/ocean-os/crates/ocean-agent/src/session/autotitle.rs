@@ -257,9 +257,10 @@ impl AgentRuntime {
         }
     }
 
-    /// The cheapest model of the chat's own provider that can answer now, else
-    /// the chat's own model. Nothing is loaded on a local server for a title:
-    /// its models have no price, so the one that just answered is asked.
+    /// The `[roles] tiny` model if it is of the chat's provider and can answer
+    /// now, else the cheapest model of that provider that can, else the chat's
+    /// own model. Nothing is loaded on a local server for a title: its models
+    /// have no price, so the one that just answered is asked.
     pub(crate) fn state_for_title(&self, call: &TitleCall) -> Option<RuntimeState> {
         let mut priced: Vec<(f64, String)> = model_routes()
             .into_iter()
@@ -282,7 +283,11 @@ impl AgentRuntime {
                 && config.selection.provider.as_str() == call.provider
                 && config.readiness_with_health(&env, &health).ok
         };
-        let models = priced.into_iter().map(|(_, id)| id).chain([own]);
+        let tiny = self.tiny_title_model();
+        let models = tiny
+            .into_iter()
+            .chain(priced.into_iter().map(|(_, id)| id))
+            .chain([own]);
         models
             .filter_map(|id| self.resolve_state_for_model(&id).ok())
             .find(usable)
@@ -418,6 +423,8 @@ impl AgentRuntime {
         Ok(Some(changed))
     }
 }
+
+mod tiny;
 
 #[cfg(test)]
 mod tests;
