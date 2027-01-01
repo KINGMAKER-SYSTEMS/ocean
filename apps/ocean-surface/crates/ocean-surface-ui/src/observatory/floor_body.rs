@@ -38,6 +38,20 @@ pub fn replay_disabled(integrity: IntegrityState, has_executions: bool) -> bool 
     !has_executions || matches!(integrity, IntegrityState::Gap | IntegrityState::Stale)
 }
 
+/// The daemon's health endpoint for the empty-floor link (reducer contract
+/// §7.1): a trailing '/' is trimmed, so "http://localhost:8087/" and
+/// "http://localhost:8087" both map to "http://localhost:8087/health".
+pub fn daemon_health_url(daemon_url: &str) -> String {
+    format!("{}/health", daemon_url.trim_end_matches('/'))
+}
+
+/// Whether the floor is empty (reducer contract §7.1): the daemon is showing
+/// no executions and the initial load has finished. During that load the
+/// empty-state link stays hidden.
+pub fn empty_floor(has_executions: bool, loading: bool) -> bool {
+    !has_executions && !loading
+}
+
 /// The details line of the error card: the `last_error` text, with the HTTP
 /// status spelled out when the text carries one ("daemon answered 503: ...").
 pub fn connection_details(last_error: Option<&str>) -> String {
@@ -127,6 +141,26 @@ mod tests {
     fn an_empty_floor_disables_replay_even_live() {
         assert!(replay_disabled(IntegrityState::Live, false));
         assert!(replay_disabled(IntegrityState::Historical, false));
+    }
+
+    #[test]
+    fn health_url_appends_health_with_or_without_trailing_slash() {
+        assert_eq!(
+            daemon_health_url("http://localhost:8087/"),
+            "http://localhost:8087/health"
+        );
+        assert_eq!(
+            daemon_health_url("http://localhost:8087"),
+            "http://localhost:8087/health"
+        );
+    }
+
+    #[test]
+    fn empty_floor_only_without_executions_and_not_loading() {
+        assert!(empty_floor(false, false));
+        assert!(!empty_floor(true, false));
+        assert!(!empty_floor(false, true));
+        assert!(!empty_floor(true, true));
     }
 
     #[test]
