@@ -1,10 +1,10 @@
-use std::collections::VecDeque;
-
 use futures_util::StreamExt;
 use gloo_net::eventsource::futures::EventSource;
 use gloo_net::http::Request;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
+
+mod snapshot_buffer;
 
 use super::domain::{
     parse_cursor, EventEnvelope, IntegrityState, ObservatorySnapshot, ObservatoryState,
@@ -14,6 +14,16 @@ use super::replay::{
     apply_fetch_error, classify_http_error, finish_replay, fold_replay_page, replay_base,
     replay_path, replay_start, FetchError, ReplayPage, MAX_REPLAY_PAGES,
 };
+use snapshot_buffer::SnapshotBuffer;
+
+/// How a snapshot fetch ended when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotOutcome {
+    Fetched,
+    /// Another fetch owns the live-event buffer and will land its own
+    /// snapshot; nothing was requested or changed.
+    Skipped,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConnectionState {
@@ -53,7 +63,8 @@ pub struct ObservatoryClient {
     /// builds the snapshot at a watermark W while the stream keeps delivering
     /// W+1.., so the snapshot alone would move the cursor back to W and make
     /// the reducer see a false gap. `reconcile_snapshot` folds these on top.
-    buffering: RwSignal<Option<VecDeque<EventEnvelope>>>,
+    /// One fetch owns the buffer at a time.
+    buffering: RwSignal<SnapshotBuffer>,
 }
 
 impl ObservatoryClient {
@@ -64,7 +75,7 @@ impl ObservatoryClient {
             loading: RwSignal::new(true),
             generation: RwSignal::new(0),
             running: RwSignal::new(None),
-            buffering: RwSignal::new(None),
+            buffering: RwSignal::new(SnapshotBuffer::default()),
         }
     }
 
@@ -93,15 +104,24 @@ impl ObservatoryClient {
             }
             self.connection.set(ConnectionState::Connecting);
             let base = base_url.get_untracked();
-            if let Err(error) = self.fetch_snapshot(&base).await {
-                let unsupported = error.is_unsupported();
-                self.fail(error);
-                if unsupported {
-                    // Retrying cannot add routes; a Refresh starts over.
-                    break;
+            match self.fetch_snapshot(&base).await {
+                Ok(SnapshotOutcome::Fetched) => {}
+                Ok(SnapshotOutcome::Skipped) => {
+                    // A Refresh is landing the snapshot; wait for it before
+                    // opening the stream at its cursor.
+                    gloo_timers::future::TimeoutFuture::new(500).await;
+                    continue;
                 }
-                gloo_timers::future::TimeoutFuture::new(2_000).await;
-                continue;
+                Err(error) => {
+                    let unsupported = error.is_unsupported();
+                    self.fail(error);
+                    if unsupported {
+                        // Retrying cannot add routes; a Refresh starts over.
+                        break;
+                    }
+                    gloo_timers::future::TimeoutFuture::new(2_000).await;
+                    continue;
+                }
             }
             let cursor = self.state.get_untracked().cursor;
             let stream_url = endpoint(&base, &format!("/v1/observatory/events?after={cursor}"));
@@ -158,19 +178,7 @@ impl ObservatoryClient {
                     Ok(event) => {
                         if self
                             .buffering
-                            .try_update(|buffer| {
-                                if let Some(events) = buffer {
-                                    // Bounded: the oldest go first, and the
-                                    // cursor left behind still fits the replay.
-                                    if events.len() >= MAX_BUFFERED_EVENTS {
-                                        events.pop_front();
-                                    }
-                                    events.push_back(event.clone());
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
+                            .try_update_untracked(|buffer| buffer.push(event.clone()))
                             .unwrap_or(false)
                         {
                             continue;
@@ -222,11 +230,15 @@ impl ObservatoryClient {
         }
         let base = base_url.get_untracked();
         spawn_local(async move {
+            if self.buffering.with_untracked(SnapshotBuffer::is_active) {
+                // A snapshot is already in flight and will land on its own.
+                return;
+            }
             self.connection.set(ConnectionState::Resyncing);
-            if let Err(error) = self.fetch_snapshot(&base).await {
-                self.fail(error);
-            } else {
-                self.connection.set(ConnectionState::Live);
+            match self.fetch_snapshot(&base).await {
+                Ok(SnapshotOutcome::Fetched) => self.connection.set(ConnectionState::Live),
+                Ok(SnapshotOutcome::Skipped) => {}
+                Err(error) => self.fail(error),
             }
         });
     }
@@ -309,28 +321,40 @@ impl ObservatoryClient {
         Ok(Some(finish_replay(state, target)))
     }
 
-    async fn fetch_snapshot(&self, base: &str) -> Result<(), FetchError> {
-        self.loading.set(true);
+    async fn fetch_snapshot(&self, base: &str) -> Result<SnapshotOutcome, FetchError> {
         // The stream keeps running while the snapshot is built and fetched:
-        // hold what it delivers until the snapshot lands.
-        self.buffering.set(Some(VecDeque::new()));
-        let response = Request::get(&endpoint(base, "/v1/observatory/snapshot"))
-            .send()
-            .await
-            .map_err(|error| FetchError::Network(format!("snapshot unavailable: {error}")))?;
-        if !response.ok() {
-            let status = response.status();
-            let detail = response.text().await.unwrap_or_default();
-            return Err(classify_http_error(status, &detail, false));
-        }
-        let snapshot = response
-            .json::<ObservatorySnapshot>()
-            .await
-            .map_err(|error| FetchError::Invalid(format!("snapshot invalid: {error}")))?;
+        // hold what it delivers until the snapshot lands. One fetch owns the
+        // buffer; a second would discard or steal what the first holds.
+        let Some(token) = self
+            .buffering
+            .try_update_untracked(|buffer| buffer.begin())
+            .flatten()
+        else {
+            return Ok(SnapshotOutcome::Skipped);
+        };
+        self.loading.set(true);
+        let snapshot = match request_snapshot(base).await {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                // Nothing will reconcile against a snapshot that never came:
+                // let the held events through instead of dropping them.
+                let held = self
+                    .buffering
+                    .try_update_untracked(|buffer| buffer.take(token))
+                    .flatten()
+                    .unwrap_or_default();
+                for event in held {
+                    self.state.update(|state| {
+                        *state = apply(state.clone(), event);
+                    });
+                }
+                return Err(error);
+            }
+        };
         let buffered = self
             .buffering
-            .try_update(|buffer| buffer.take())
-            .unwrap_or_default()
+            .try_update_untracked(|buffer| buffer.take(token))
+            .flatten()
             .unwrap_or_default();
         // Preserve the session-local slot registry across refreshes, resyncs,
         // and replay scrubbing so existing cubicles never move.
@@ -338,7 +362,7 @@ impl ObservatoryClient {
         self.state
             .set(reconcile_snapshot(snapshot, &previous, buffered));
         self.loading.set(false);
-        Ok(())
+        Ok(SnapshotOutcome::Fetched)
     }
 
     /// Record a failed fetch. Only a genuine connection loss reads as
@@ -346,18 +370,8 @@ impl ObservatoryClient {
     /// mean history is unavailable while the daemon stays reachable.
     fn fail(&self, error: FetchError) {
         self.loading.set(false);
-        // Nothing will reconcile against a snapshot that never came: let the
-        // held events through instead of dropping them.
-        let buffered = self
-            .buffering
-            .try_update(|buffer| buffer.take())
-            .unwrap_or_default()
-            .unwrap_or_default();
-        for event in buffered {
-            self.state.update(|state| {
-                *state = apply(state.clone(), event);
-            });
-        }
+        // The buffer is not touched here: it belongs to the fetch that began
+        // it, which releases it (and flushes it on failure) itself.
         let mut disconnected = true;
         self.state.update(|state| {
             disconnected = apply_fetch_error(state, &error);
@@ -372,11 +386,21 @@ impl ObservatoryClient {
     }
 }
 
-/// The most live events held during one snapshot fetch. The stream is not
-/// paused, so a daemon that is far ahead of the snapshot can deliver more;
-/// the oldest are dropped and the next event then reads as a real gap, which
-/// asks for the snapshot that resolves it.
-const MAX_BUFFERED_EVENTS: usize = 512;
+async fn request_snapshot(base: &str) -> Result<ObservatorySnapshot, FetchError> {
+    let response = Request::get(&endpoint(base, "/v1/observatory/snapshot"))
+        .send()
+        .await
+        .map_err(|error| FetchError::Network(format!("snapshot unavailable: {error}")))?;
+    if !response.ok() {
+        let status = response.status();
+        let detail = response.text().await.unwrap_or_default();
+        return Err(classify_http_error(status, &detail, false));
+    }
+    response
+        .json::<ObservatorySnapshot>()
+        .await
+        .map_err(|error| FetchError::Invalid(format!("snapshot invalid: {error}")))
+}
 
 /// Reset to `snapshot` and fold `buffered` on top in cursor order, so a
 /// refresh never moves the floor back to the watermark nor drops the events
@@ -415,6 +439,7 @@ fn endpoint(base: &str, path: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::snapshot_buffer::SnapshotBuffer;
     use super::{endpoint, loop_is_running, reconcile_snapshot};
     use crate::observatory::domain::{
         Correlation, EventEnvelope, EventKind, EventPayload, ExecutionPhase, IntegrityState,
@@ -481,6 +506,30 @@ mod tests {
         assert!(reconciled.nodes.contains_key("exec-11"));
         assert!(reconciled.nodes.contains_key("exec-12"));
         assert!(!reconciled.seen_event_ids.contains("event-9"));
+    }
+
+    #[test]
+    fn overlapping_fetches_share_no_buffer_and_drop_no_event() {
+        // Refresh clicked twice (or during a resync) while events stream.
+        let mut buffer = SnapshotBuffer::default();
+        let mut state = apply(ObservatoryState::default(), admitted(8));
+        let first = buffer.begin().expect("fetch A owns the buffer");
+        assert!(buffer.push(admitted(11)));
+        // Fetch B finds A in flight: it is skipped and touches nothing.
+        assert!(buffer.begin().is_none());
+        assert!(buffer.push(admitted(12)));
+        // A lands at watermark 10 and takes everything the stream delivered.
+        let held = buffer.take(first).expect("A releases its own buffer");
+        state = reconcile_snapshot(snapshot_at(10), &state, held);
+        assert_eq!(state.cursor, 12);
+        assert_eq!(state.integrity, IntegrityState::Live);
+        assert!(state.nodes.contains_key("exec-11"));
+        assert!(state.nodes.contains_key("exec-12"));
+        // With no fetch in flight the next event applies live, no gap.
+        assert!(!buffer.push(admitted(13)));
+        state = apply(state, admitted(13));
+        assert_eq!(state.cursor, 13);
+        assert_eq!(state.integrity, IntegrityState::Live);
     }
 
     #[test]
