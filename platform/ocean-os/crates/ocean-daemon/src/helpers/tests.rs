@@ -1128,12 +1128,20 @@ async fn a_note_is_refused_to_a_session_that_the_sender_cannot_reach() {
     let args = |fields: Value| with(json!({ "session_id": helper }), fields);
     for (call, reason) in [
         (
-            args(json!({ "note": "n", "session_id": stranger })),
-            "no helper and no sender",
+            args(json!({ "note": "n", "session_id": fixture.chat })),
+            "cannot send a note to itself",
         ),
         (
-            args(json!({ "note": "n", "session_id": fixture.chat })),
-            "no helper and no sender",
+            args(json!({ "note": "n", "text": "t", "session_id": stranger })),
+            "not both",
+        ),
+        (
+            args(json!({ "text": "t", "session_id": stranger })),
+            "has no helper with the session id",
+        ),
+        (
+            args(json!({ "note": "n", "reply_to": "q", "session_id": stranger })),
+            "`reply_to` goes with `text`",
         ),
         (
             args(json!({ "note": "n", "session_id": "nobody" })),
@@ -1160,6 +1168,87 @@ async fn a_note_is_refused_to_a_session_that_the_sender_cannot_reach() {
     assert!(notes_of(&fixture, helper).await.is_empty());
     assert!(notes_of(&fixture, stranger).await.is_empty());
     assert_eq!(fixture.tasks().await.len(), 1);
+}
+
+/// A note to a session that is neither a helper nor the sender, with a turn that can be
+/// answered: the answer of the person comes from `allow`.
+async fn a_note_to_a_stranger(fixture: &Fixture, stranger: SessionId, answer: Option<bool>) {
+    let note = json!({ "session_id": stranger, "note": "hello there" });
+    fixture.sends(vec![(SEND, note)], |_| Answer::Says("done"));
+    let Some(allow) = answer else {
+        fixture.say(json!({})).await;
+        return;
+    };
+    fixture.start(json!({ "decision_token": "secret" })).await;
+    let permission = wait_for("a question for a person", async || {
+        fixture
+            .state
+            .permissions
+            .read()
+            .await
+            .iter()
+            .next()
+            .map(|(id, waiter)| (*id, waiter.status.clone()))
+    })
+    .await;
+    assert!(permission.1.person_required && !permission.1.can_always_allow);
+    let decision = match allow {
+        true => crate::PermissionDecisionBody::Allow,
+        false => crate::PermissionDecisionBody::Deny { reason: None },
+    };
+    let (status, _) = crate::resolve_permission_waiter(
+        &fixture.state,
+        permission.0,
+        decision,
+        crate::DecisionProof::Token(Some("secret")),
+        true,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    fixture.is_free(fixture.chat).await;
+}
+
+#[tokio::test]
+async fn a_note_to_a_stranger_is_saved_only_when_a_person_allows_it() {
+    let fixture = Fixture::new().await;
+    let stranger = SessionId::new_v4();
+    a_note_to_a_stranger(&fixture, stranger, Some(true)).await;
+    let notes = notes_of(&fixture, stranger).await;
+    assert_eq!(notes.len(), 1, "{}", fixture.saved(fixture.chat));
+    assert_eq!(notes[0].result.as_deref(), Some("hello there"));
+    assert_eq!(notes[0].from_session, Some(fixture.chat));
+    assert!(fixture.tasks().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_note_to_a_stranger_that_a_person_denies_is_not_saved() {
+    let fixture = Fixture::new().await;
+    let stranger = SessionId::new_v4();
+    a_note_to_a_stranger(&fixture, stranger, Some(false)).await;
+    assert!(notes_of(&fixture, stranger).await.is_empty());
+    assert!(fixture.saved(fixture.chat).contains("permission denied"));
+}
+
+#[tokio::test]
+async fn a_note_to_a_stranger_is_refused_at_once_where_nobody_can_answer() {
+    let fixture = Fixture::new().await;
+    let stranger = SessionId::new_v4();
+    a_note_to_a_stranger(&fixture, stranger, None).await;
+    assert!(notes_of(&fixture, stranger).await.is_empty());
+    let saved = fixture.saved(fixture.chat);
+    assert!(saved.contains("nobody can answer"), "{saved}");
+    assert!(fixture.state.permissions.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_note_to_a_helper_asks_nobody() {
+    let fixture = Fixture::new().await;
+    let helper = a_done_helper(&fixture).await;
+    let call = json!({ "session_id": helper, "note": "remember the tests" });
+    fixture.sends(vec![(SEND, call)], |_| Answer::Says("done"));
+    fixture.say(json!({})).await;
+    assert_eq!(notes_of(&fixture, helper).await.len(), 1);
+    assert!(fixture.state.permissions.read().await.is_empty());
 }
 
 #[tokio::test]
