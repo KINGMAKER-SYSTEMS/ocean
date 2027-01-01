@@ -365,6 +365,28 @@ fn should_handle_recall_shortcut(
     in_tauri && command && shift && !alt && key.eq_ignore_ascii_case("f")
 }
 
+fn should_handle_floor_shortcut(
+    in_tauri: bool,
+    command: bool,
+    shift: bool,
+    alt: bool,
+    key: &str,
+) -> bool {
+    in_tauri && command && shift && !alt && key.eq_ignore_ascii_case("o")
+}
+
+/// The Floor shortcut opens the Floor only where the device offers it.
+fn should_open_floor_on_shortcut(
+    in_tauri: bool,
+    offers_floor: bool,
+    command: bool,
+    shift: bool,
+    alt: bool,
+    key: &str,
+) -> bool {
+    offers_floor && should_handle_floor_shortcut(in_tauri, command, shift, alt, key)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SurfaceVoiceLayout {
     center_stage: bool,
@@ -2456,6 +2478,7 @@ pub fn App(daemon: Daemon) -> impl IntoView {
 
     // Cmd/Ctrl+P opens the dedicated session switcher only on Tauri, preserving
     // browser/PWA shortcuts. Cmd/Ctrl+Shift+F opens transcript Recall on Tauri;
+    // Cmd/Ctrl+Shift+O opens Ocean Floor on Tauri where the device offers it;
     // Cmd/Ctrl+K closes the Island before PaletteView handles the same event.
     let _island_shortcut = window_event_listener(ev::keydown, move |e: ev::KeyboardEvent| {
         if e.is_composing() {
@@ -2485,6 +2508,17 @@ pub fn App(daemon: Daemon) -> impl IntoView {
             e.prevent_default();
             e.stop_propagation();
             open_island.run(IslandMode::Recall);
+        } else if should_open_floor_on_shortcut(
+            in_tauri,
+            device.offers(Feature::Floor),
+            command,
+            e.shift_key(),
+            e.alt_key(),
+            &e.key(),
+        ) {
+            e.prevent_default();
+            e.stop_propagation();
+            show_floor.set(true);
         }
     });
     on_cleanup(move || _island_shortcut.remove());
@@ -3718,14 +3752,16 @@ mod tests {
         append_dictation, apply_slash_input, competing_reveal_open, composer_height_px,
         composer_overflow_y, council_open_visibility, execute_planner_workflow, first_word,
         initial_planner_context, island_open_visibility, parse_deep_link, planner_candidates,
-        run_slash, selected_planner_context, should_handle_recall_shortcut,
-        should_handle_sessions_shortcut, should_submit_composer_key, slash_takes_arguments,
+        run_slash, selected_planner_context, should_handle_floor_shortcut,
+        should_handle_recall_shortcut, should_handle_sessions_shortcut,
+        should_open_floor_on_shortcut, should_submit_composer_key, slash_takes_arguments,
         thinking_arg, thinking_usage_hint, token_footprint_chip, token_usage_label, topmost_reveal,
         window_escape_should_handle, DeepLinkAction, PlannerAction, PlannerContext,
         PlannerWorkflowFailureStage, PlannerWorkflowOps, PlannerWorkflowRequest, RevealSurface,
         RevealVisibility, ThinkingArg, COMPOSER_MAX_HEIGHT_PX, COMPOSER_MIN_HEIGHT_PX,
     };
     use crate::daemon::{Daemon, ProjectInfo, TokenStats, WorktreeInfo};
+    use crate::device::{Device, Feature};
     use crate::palette::{Command, CommandRegistry, CommandScope};
     use futures_util::future::LocalBoxFuture;
     use futures_util::FutureExt;
@@ -3789,6 +3825,54 @@ mod tests {
             true, true, false, false, "f"
         ));
         assert!(!should_handle_recall_shortcut(true, true, true, true, "f"));
+    }
+
+    #[test]
+    fn floor_shortcut_preserves_browser_commands() {
+        assert!(should_handle_floor_shortcut(true, true, true, false, "O"));
+        assert!(should_handle_floor_shortcut(true, true, true, false, "o"));
+        assert!(!should_handle_floor_shortcut(false, true, true, false, "O"));
+        assert!(!should_handle_floor_shortcut(true, true, false, false, "o"));
+        assert!(!should_handle_floor_shortcut(true, true, true, true, "o"));
+        assert!(!should_handle_floor_shortcut(true, false, true, false, "o"));
+        assert!(!should_handle_floor_shortcut(true, true, true, false, "f"));
+    }
+
+    #[test]
+    fn the_floor_shortcut_press_opens_the_floor_only_where_it_is_offered() {
+        let owner = Owner::new();
+        owner.set();
+        // The Tauri shell page has no connected-device mode, so it offers Floor.
+        let device = Device::new();
+        assert!(device.offers(Feature::Floor));
+        assert!(should_open_floor_on_shortcut(
+            true,
+            device.offers(Feature::Floor),
+            true,
+            true,
+            false,
+            "O"
+        ));
+        // Withheld feature, the browser, or the wrong chord opens nothing.
+        assert!(!should_open_floor_on_shortcut(
+            true, false, true, true, false, "o"
+        ));
+        assert!(!should_open_floor_on_shortcut(
+            false,
+            device.offers(Feature::Floor),
+            true,
+            true,
+            false,
+            "o"
+        ));
+        assert!(!should_open_floor_on_shortcut(
+            true,
+            device.offers(Feature::Floor),
+            true,
+            false,
+            false,
+            "o"
+        ));
     }
 
     #[test]
