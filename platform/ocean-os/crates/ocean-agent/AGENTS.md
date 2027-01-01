@@ -1171,7 +1171,7 @@ execution context while retaining the original durable prompt.
   preamble stripping to legacy titles and first-user fallback text. Validate
   with `cargo test --locked -p ocean-agent --lib session::title_tests`.
 - `src/session/autotitle.rs` owns every change of a title after a chat has begun,
-  and the calls to a small model that writes one. `record_turn_completed_with_lease`
+  and the calls to a small model that writes one. The model of `[roles] tiny` is tried first (`autotitle/tiny.rs`), under the same checks. `record_turn_completed_with_lease`
   asks `TitleCall::due` when a turn has answered. `Session::title_calls` counts a
   call as made in that same save, so neither a failure, a restart nor a compaction
   brings a third one. The rules hold for every change here: only a chat whose

@@ -778,6 +778,14 @@ impl SessionMessages {
         Ok(tokio::task::spawn_blocking(move || work(&lock(&store))).await??)
     }
 
+    /// One short read now, for a call that cannot wait (`explicit_permission_preview`).
+    pub(crate) fn read_now<T>(
+        &self,
+        work: impl FnOnce(&SessionMessageStore) -> Result<T, RoomStoreError>,
+    ) -> Result<T, RoomStoreError> {
+        work(&lock(&self.store))
+    }
+
     async fn write(self: &Arc<Self>, id: AgentTurnId, outcome: Outcome) -> anyhow::Result<()> {
         let messages = Arc::clone(self);
         self.with_store(move |store| {
@@ -1296,7 +1304,12 @@ impl SessionMessages {
             let now = Utc::now();
             let before = |days: u32| (now - DAY * days).timestamp_millis();
             let (results, rows) = (before(RESULT_DAYS), before(ROW_DAYS));
-            let cleaned = self.with_store(move |store| store.clean_up(results, rows));
+            let at = now.timestamp_millis();
+            // A note that nobody read in `NOTE_DAYS` days goes as well.
+            let cleaned = self.with_store(move |store| {
+                store.clean_up(results, rows)?;
+                store.expire_notes(at).map(drop)
+            });
             if let Err(error) = cleaned.await {
                 tracing::warn!(%error, "could not clean up old messages");
             }
@@ -3429,6 +3442,27 @@ mod tests {
         clean_up.unwrap().await.unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_note_that_nobody_read_goes_with_the_daily_clean_up() {
+        let fixture = Fixture::new().await;
+        let messages = &fixture.state.session_messages;
+        let chat = SessionId::new_v4();
+        let now = Utc::now().timestamp_millis();
+        let (old, fresh) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, days) in [(old, 8), (fresh, 6)] {
+            let row = SessionMessage::new(id, Some(chat), now - days * 24 * 60 * 60 * 1000);
+            messages
+                .with_store(move |store| store.save_note(&row, chat, "n"))
+                .await
+                .unwrap();
+        }
+        let clean_up = tokio::spawn(Arc::clone(messages).clean_up_daily());
+        wait_for(async || fixture.row(old).await.is_none().then_some(())).await;
+        assert!(fixture.row(fresh).await.is_some());
+        fixture.state.shutdown.cancel();
+        clean_up.await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_request_is_kept_only_while_a_restart_may_run_it() {
         let mut fixture = Fixture::new().await;
@@ -4226,6 +4260,10 @@ mod tests {
             (
                 "Time to answer a question",
                 format!("{} h", questions::ANSWER_TIME.as_secs() / 3_600),
+            ),
+            (
+                "Time for a note to be read",
+                format!("{} days", ocean_store::session_messages::NOTE_DAYS),
             ),
         ];
         assert_eq!(documented, limits);

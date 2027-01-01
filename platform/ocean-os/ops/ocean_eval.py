@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 # `-I` leaves the script's own folder out.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1236,8 +1237,11 @@ def daemon_turn(port, member, config, session, workdir, prompt, folder):
     # Kept in the turn folder, so posting the same turn again repeats its id and starts nothing twice.
     id_file = folder / "message_id"
     message_id = id_file.read_text().strip() if id_file.is_file() else ""
-    if not message_id:
-        message_id = "eval-" + secrets.token_hex(16)
+    try:
+        uuid.UUID(message_id)
+    except ValueError:
+        # The daemon parses the id as a UUID; an empty or older "eval-..." id is replaced.
+        message_id = str(uuid.uuid4())
         id_file.write_text(message_id)
     ack = mutate(port, member, "/v1/agent/turns", {
         "session_id": session, "cwd": str(workdir), "prompt": prompt,

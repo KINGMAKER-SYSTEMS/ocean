@@ -212,8 +212,11 @@ Later-round calls are issued sequentially, independent groups first, and the eng
 evaluated after every returned mark so a stopping decision avoids the next provider
 call. An unresolved sequential topic aborts at its deadline instead of forcing a winner.
 Shipped execution bounds also include maximum deliberation rounds, a 45-second timeout
-per model call, and a 512-token output cap per model call. There is no aggregate
-per-topic token accounting or token ceiling yet. `convene.rs` grants a firekeeper only
+per model call, and a 512-token output cap per model call. Per-topic token
+accounting is built: each worker call adds the input and output tokens its provider
+reported to the topic's total, and the topic detail read and the terminal
+`Converged`/`Aborted` event carry `tokens: {input, output, calls}` (`calls` counts only
+calls that reported usage). A token ceiling is not built. `convene.rs` grants a firekeeper only
 after the engine has a decision and emits `Converged`/`Aborted`. Replay recordings now
 carry reviewer correlation metadata so the evidence path is reproducible offline.
 
@@ -283,5 +286,5 @@ below:
 
 The convergence engine, the unforgeable `claim_outcome` gate (OCEAN-229), and
 the persisted escrow trio (OCEAN-246) are real code. The remaining anti-capture
-predicates, staking economics, and aggregate per-topic token accounting are
+predicates, and staking economics are
 follow-ups; the embedded daemon wiring described above is live.

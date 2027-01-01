@@ -1,6 +1,9 @@
 use leptos::prelude::*;
 
-use super::domain::{short_id, ExecutionPhase, ObservatoryState, TruthProvenance};
+use super::domain::{short_id, ExecutionState, ObservatoryState, TruthProvenance};
+
+mod aggregate;
+mod model;
 
 #[component]
 pub fn ExecutionInspector(
@@ -10,7 +13,16 @@ pub fn ExecutionInspector(
 ) -> impl IntoView {
     view! {
         <Show when=move || selected.get().is_some()>
-            <aside class="ocean-floor__inspector" aria-label="Selected execution inspector">
+            <aside
+                class="ocean-floor__inspector"
+                aria-label="Selected execution inspector"
+                on:keydown=move |event| {
+                    if closes_inspector(&event.key()) {
+                        event.stop_propagation();
+                        selected.set(None);
+                    }
+                }
+            >
                 {move || {
                     let Some(execution_id) = selected.get() else {
                         return ().into_any();
@@ -19,21 +31,20 @@ pub fn ExecutionInspector(
                     let Some(node) = current.nodes.get(&execution_id).cloned() else {
                         return ().into_any();
                     };
+                    // Reducer contract §6.3: an execution the list collapsed
+                    // into its aggregate row gets the notice, not details.
+                    if aggregate::is_in_aggregate_view(&current.nodes, &execution_id) {
+                        return (
+                            inspector_head(node.label(), selected),
+                            view! { <p role="status">{aggregate::AGGREGATE_VIEW_NOTICE}</p> },
+                        )
+                            .into_any();
+                    }
+                    let topology = topology(&current, &node);
                     let session_id = node.session_id.clone();
                     let transcript_session = session_id.clone();
                     view! {
-                        <div class="ocean-floor__inspector-head">
-                            <div>
-                                <span class="ocean-floor__inspector-kicker">"Execution station"</span>
-                                <h2>{node.label()}</h2>
-                            </div>
-                            <button
-                                class="ocean-floor__icon-button"
-                                type="button"
-                                aria-label="close inspector"
-                                on:click=move |_| selected.set(None)
-                            >"✕"</button>
-                        </div>
+                        {inspector_head(node.label(), selected)}
                         <div class="ocean-floor__status-line">
                             <span class=format!("ocean-floor__phase is-{}", node.phase.label().replace(' ', "-"))>
                                 {node.phase.label()}
@@ -45,7 +56,7 @@ pub fn ExecutionInspector(
                             <div><dt>"Root"</dt><dd>{short_id(&node.root_execution_id)}</dd></div>
                             <div><dt>"Session"</dt><dd>{if session_id.is_empty() { "not projected".into() } else { short_id(&session_id) }}</dd></div>
                             <div><dt>"Cursor"</dt><dd>{node.last_cursor}</dd></div>
-                            <div><dt>"Model"</dt><dd>{node.model_alias.clone().unwrap_or_else(|| "not projected".into())}</dd></div>
+                            <div><dt>"Model"</dt><dd>{model::model_label(&node)}</dd></div>
                             <div><dt>"Duration"</dt><dd>{duration_label(&node)}</dd></div>
                         </dl>
                         <Show when=move || node.permission_waiting>
@@ -60,7 +71,7 @@ pub fn ExecutionInspector(
                                 view! { <p>"No tools in flight."</p> }.into_any()
                             } else {
                                 view! {
-                                    <ul>
+                                    <ul role="list" aria-label="Current activity">
                                         {node.tools.values().map(|activity| view! {
                                             <li>
                                                 <span class="ocean-floor__activity-dot"></span>
@@ -71,6 +82,28 @@ pub fn ExecutionInspector(
                                     </ul>
                                 }.into_any()
                             }}
+                        </section>
+                        <section class="ocean-floor__activity">
+                            <h3>"Topology"</h3>
+                            <ul role="list" aria-label="Topology">
+                                <li>
+                                    <span>"Parent"</span>
+                                    {match topology.parent {
+                                        Some(link) => topology_link(link, selected).into_any(),
+                                        None => view! { <span>"none"</span> }.into_any(),
+                                    }}
+                                </li>
+                                {if topology.children.is_empty() {
+                                    view! { <li><span>"Children"</span><span>"none"</span></li> }.into_any()
+                                } else {
+                                    topology.children.into_iter().map(|link| view! {
+                                        <li>
+                                            <span>"Child"</span>
+                                            {topology_link(link, selected)}
+                                        </li>
+                                    }).collect_view().into_any()
+                                }}
+                            </ul>
                         </section>
                         <button
                             class="ocean-floor__transcript-link"
@@ -86,76 +119,110 @@ pub fn ExecutionInspector(
     }
 }
 
-#[component]
-pub fn SemanticExecutionList(
-    state: RwSignal<ObservatoryState>,
-    selected: RwSignal<Option<String>>,
-) -> impl IntoView {
-    let nodes = Memo::new(move |_| state.get().nodes.into_values().collect::<Vec<_>>());
+/// Reducer contract §9.1: Escape inside the inspector closes it like the close button.
+fn closes_inspector(key: &str) -> bool {
+    key == "Escape"
+}
+
+/// The heading row every inspector body shares: kicker, execution label, and
+/// the close button Escape mirrors.
+fn inspector_head(label: String, selected: RwSignal<Option<String>>) -> impl IntoView {
     view! {
-        <div class="ocean-floor__semantic" aria-label="Execution list">
-            <div class="ocean-floor__semantic-head">
-                <h2>"Executions"</h2>
-                <span>{move || format!("{} tracked", state.get().nodes.len())}</span>
+        <div class="ocean-floor__inspector-head">
+            <div>
+                <span class="ocean-floor__inspector-kicker">"Execution station"</span>
+                <h2>{label}</h2>
             </div>
-            <Show
-                when=move || !state.get().nodes.is_empty()
-                fallback=|| view! {
-                    <div class="ocean-floor__empty">
-                        <strong>"The floor is quiet."</strong>
-                        <span>"Start an Ocean turn and its truthful execution state will appear here."</span>
-                    </div>
-                }
-            >
-                <ul class="ocean-floor__execution-list">
-                    <For
-                        each=move || nodes.get()
-                        key=|node| node.execution_id.clone()
-                        children=move |node| {
-                            let execution_id = node.execution_id.clone();
-                            let selected_id = node.execution_id.clone();
-                            let label = node.label();
-                            let detail = node_detail(&node);
-                            let phase = node.phase;
-                            view! {
-                                <li>
-                                    <button
-                                        type="button"
-                                        class="ocean-floor__execution-row"
-                                        class:is-selected=move || selected.get().as_deref() == Some(selected_id.as_str())
-                                        on:click=move |_| selected.set(Some(execution_id.clone()))
-                                    >
-                                        <span class=format!("ocean-floor__lamp is-{}", phase.label().replace(' ', "-")) aria-hidden="true"></span>
-                                        <span class="ocean-floor__execution-copy">
-                                            <strong>{label}</strong>
-                                            <span>{detail}</span>
-                                        </span>
-                                        <span class="ocean-floor__phase-label">{phase.label()}</span>
-                                    </button>
-                                </li>
-                            }
-                        }
-                    />
-                </ul>
-            </Show>
+            <button
+                class="ocean-floor__icon-button"
+                type="button"
+                aria-label="close inspector"
+                on:click=move |_| selected.set(None)
+            >"✕"</button>
         </div>
     }
 }
 
-fn node_detail(node: &super::domain::ExecutionState) -> String {
-    if node.permission_waiting {
-        return "permission waiting".into();
+/// One related execution in the Topology section. `navigable` is false when the
+/// execution is not in `state.nodes` (evicted or never projected).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TopologyLink {
+    execution_id: String,
+    label: String,
+    navigable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Topology {
+    parent: Option<TopologyLink>,
+    children: Vec<TopologyLink>,
+}
+
+fn topology_link_for(current: &ObservatoryState, execution_id: &str) -> TopologyLink {
+    match current.nodes.get(execution_id) {
+        Some(related) => TopologyLink {
+            execution_id: execution_id.to_string(),
+            label: related.label(),
+            navigable: true,
+        },
+        None => TopologyLink {
+            execution_id: execution_id.to_string(),
+            label: short_id(execution_id),
+            navigable: false,
+        },
     }
-    if let Some(tool) = node.tools.values().next() {
-        return format!("using {}", tool.tool_name);
+}
+
+/// Parent and children of `node`. The parent comes from the node, or from an
+/// edge naming it as child when the node carries none; children are the
+/// distinct children of edges whose parent is this execution, ordered by id.
+fn topology(current: &ObservatoryState, node: &ExecutionState) -> Topology {
+    let parent_id = node
+        .parent_execution_id
+        .clone()
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            current
+                .edges
+                .values()
+                .find(|edge| edge.child_execution_id == node.execution_id)
+                .map(|edge| edge.parent_execution_id.clone())
+                .filter(|id| !id.is_empty())
+        });
+    let mut child_ids: Vec<&str> = current
+        .edges
+        .values()
+        .filter(|edge| {
+            edge.parent_execution_id == node.execution_id
+                && !edge.child_execution_id.is_empty()
+                && edge.child_execution_id != node.execution_id
+        })
+        .map(|edge| edge.child_execution_id.as_str())
+        .collect();
+    child_ids.sort_unstable();
+    child_ids.dedup();
+    Topology {
+        parent: parent_id.map(|id| topology_link_for(current, &id)),
+        children: child_ids
+            .into_iter()
+            .map(|id| topology_link_for(current, id))
+            .collect(),
     }
-    match node.phase {
-        ExecutionPhase::Admitted => "admitted".into(),
-        ExecutionPhase::Running => "running".into(),
-        ExecutionPhase::Finished => "execution complete".into(),
-        ExecutionPhase::Error => "execution error".into(),
-        ExecutionPhase::Canceled => "interrupted".into(),
-        ExecutionPhase::TimedOut => "timed out".into(),
+}
+
+fn topology_link(link: TopologyLink, selected: RwSignal<Option<String>>) -> impl IntoView {
+    if link.navigable {
+        let target = link.execution_id;
+        view! {
+            <button
+                class="ocean-floor__transcript-link"
+                type="button"
+                on:click=move |_| selected.set(Some(target.clone()))
+            >{link.label}</button>
+        }
+        .into_any()
+    } else {
+        view! { <span>{link.label}</span> }.into_any()
     }
 }
 
@@ -190,7 +257,7 @@ fn format_duration(duration_millis: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observatory::domain::{ExecutionState, TruthProvenance};
+    use crate::observatory::domain::{ExecutionPhase, ExecutionState, TruthProvenance};
 
     fn node(phase: ExecutionPhase, duration_millis: Option<u64>) -> ExecutionState {
         ExecutionState {
@@ -206,11 +273,114 @@ mod tests {
             permission_waiting: false,
             permission_reason: None,
             model_alias: None,
+            model_rerouted_to: None,
             floor_slot: 0,
             started_at: "2026-07-17T00:00:00Z".into(),
             last_cursor: 1,
             duration_millis,
         }
+    }
+
+    fn edge(parent: &str, child: &str) -> crate::observatory::domain::SnapshotEdge {
+        crate::observatory::domain::SnapshotEdge {
+            edge_id: format!("{parent}>{child}"),
+            parent_execution_id: parent.into(),
+            child_execution_id: child.into(),
+            ..Default::default()
+        }
+    }
+
+    fn state_with(ids: &[&str], edges: &[(&str, &str)]) -> ObservatoryState {
+        let mut state = ObservatoryState::default();
+        for id in ids {
+            let mut n = node(ExecutionPhase::Running, None);
+            n.execution_id = (*id).into();
+            state.nodes.insert((*id).into(), n);
+        }
+        for (p, c) in edges {
+            let e = edge(p, c);
+            state.edges.insert(e.edge_id.clone(), e);
+        }
+        state
+    }
+
+    #[test]
+    fn only_escape_closes_the_inspector() {
+        assert!(closes_inspector("Escape"));
+        assert!(!closes_inspector("Enter"));
+        assert!(!closes_inspector("Tab"));
+        assert!(!closes_inspector("escape"));
+    }
+
+    #[test]
+    fn inspector_section_lists_carry_role_and_accessible_name() {
+        let source = include_str!("inspector.rs");
+        for name in ["Current activity", "Topology"] {
+            let needle = format!("<ul role=\"list\" aria-label=\"{name}\">");
+            assert!(source.contains(&needle), "missing labelled list: {name}");
+        }
+    }
+
+    #[test]
+    fn aggregate_notice_is_a_status_and_keeps_the_close_button() {
+        let source = include_str!("inspector.rs");
+        assert!(source.contains("role=\"status\""));
+        assert!(source.contains("aria-label=\"close inspector\""));
+        assert!(source.contains("aggregate::AGGREGATE_VIEW_NOTICE"));
+    }
+
+    #[test]
+    fn topology_links_parent_and_children_present_in_nodes() {
+        let state = state_with(
+            &["parent", "child-b", "child-a"],
+            &[("parent", "child-b"), ("parent", "child-a")],
+        );
+        let mut child = state.nodes["child-a"].clone();
+        child.parent_execution_id = Some("parent".into());
+        let up = topology(&state, &child);
+        let parent = up.parent.expect("parent link");
+        assert_eq!(parent.execution_id, "parent");
+        assert!(parent.navigable);
+        assert!(up.children.is_empty());
+
+        let down = topology(&state, &state.nodes["parent"]);
+        assert!(down.parent.is_none());
+        let ids: Vec<_> = down
+            .children
+            .iter()
+            .map(|c| c.execution_id.as_str())
+            .collect();
+        assert_eq!(ids, ["child-a", "child-b"]);
+        assert!(down.children.iter().all(|c| c.navigable));
+    }
+
+    #[test]
+    fn topology_shows_missing_relatives_by_short_id_without_link() {
+        let state = state_with(
+            &["mid"],
+            &[
+                ("a-very-long-evicted-parent", "mid"),
+                ("mid", "a-very-long-evicted-child"),
+            ],
+        );
+        let t = topology(&state, &state.nodes["mid"]);
+        let parent = t.parent.expect("parent from edge");
+        assert!(!parent.navigable);
+        assert_eq!(parent.label, "a-very-lon");
+        assert_eq!(t.children.len(), 1);
+        assert!(!t.children[0].navigable);
+        assert_eq!(t.children[0].label, "a-very-lon");
+    }
+
+    #[test]
+    fn topology_ignores_unrelated_edges_and_duplicates() {
+        let state = state_with(&["x", "y", "z"], &[("y", "z")]);
+        assert_eq!(topology(&state, &state.nodes["x"]), Topology::default());
+        let mut dup = edge("y", "z");
+        dup.edge_id = "other".into();
+        let mut state = state;
+        state.edges.insert(dup.edge_id.clone(), dup);
+        assert_eq!(topology(&state, &state.nodes["y"]).children.len(), 1);
     }
 
     #[test]
@@ -236,13 +406,9 @@ mod tests {
     }
 
     #[test]
-    fn format_duration_renders_milliseconds_below_one_second() {
+    fn format_duration_renders_milliseconds_below_one_second_and_seconds_above() {
         assert_eq!(format_duration(0), "0 ms");
         assert_eq!(format_duration(999), "999 ms");
-    }
-
-    #[test]
-    fn format_duration_renders_seconds_at_or_above_one_second() {
         assert_eq!(format_duration(1_000), "1.0 s");
         assert_eq!(format_duration(1_049), "1.0 s");
         // {:.1} rounds the exact 1.25 half-to-even, so it renders as "1.2 s".

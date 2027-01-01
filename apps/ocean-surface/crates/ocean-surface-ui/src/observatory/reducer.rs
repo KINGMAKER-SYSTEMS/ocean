@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use super::domain::{
     parse_cursor, ActivityState, AttentionItem, AttentionPriority, EventEnvelope, EventPayload,
     ExecutionPhase, ExecutionState, IntegrityState, ObservatorySnapshot, ObservatoryState,
-    SnapshotEdge,
+    PermissionOutcome, SnapshotEdge,
 };
 
 const MAX_TRACKED_EXECUTIONS: usize = 2_000;
@@ -66,6 +66,7 @@ pub fn from_snapshot_preserving_slots(
                 permission_waiting: false,
                 permission_reason: None,
                 model_alias: None,
+                model_rerouted_to: None,
                 floor_slot,
                 started_at: node.started_at,
                 last_cursor: watermark,
@@ -128,6 +129,17 @@ pub fn apply(mut state: ObservatoryState, event: EventEnvelope) -> ObservatorySt
                 node.permission_waiting = false;
             }
         }
+        let reason = state.last_error.clone().unwrap_or_default();
+        push_attention(
+            &mut state,
+            attention_item(
+                String::new(),
+                AttentionPriority::High,
+                reason,
+                event.occurred_at.clone(),
+                true,
+            ),
+        );
     }
 
     state.observatory_id = event.observatory_id.clone();
@@ -147,6 +159,16 @@ pub fn apply(mut state: ObservatoryState, event: EventEnvelope) -> ObservatorySt
         EventPayload::DaemonStarted { .. } => {
             state.integrity = IntegrityState::Live;
             state.last_error = None;
+            push_attention(
+                &mut state,
+                attention_item(
+                    execution_id,
+                    AttentionPriority::Info,
+                    "daemon_started".into(),
+                    event.occurred_at,
+                    false,
+                ),
+            );
         }
         EventPayload::DaemonStopping { .. } => {
             state.integrity = IntegrityState::Disconnected;
@@ -187,6 +209,7 @@ pub fn apply(mut state: ObservatoryState, event: EventEnvelope) -> ObservatorySt
                             permission_waiting: false,
                             permission_reason: None,
                             model_alias: None,
+                            model_rerouted_to: None,
                             floor_slot,
                             started_at: event.occurred_at.clone(),
                             last_cursor: cursor,
@@ -223,6 +246,18 @@ pub fn apply(mut state: ObservatoryState, event: EventEnvelope) -> ObservatorySt
                     node.permission_waiting = false;
                 }
             }
+            if to_phase == ExecutionPhase::Error {
+                push_attention(
+                    &mut state,
+                    attention_item(
+                        execution_id,
+                        AttentionPriority::Critical,
+                        "execution_error".into(),
+                        event.occurred_at,
+                        false,
+                    ),
+                );
+            }
         }
         EventPayload::ExecutionHeartbeat {} => {
             if let Some(node) = state.nodes.get_mut(&execution_id) {
@@ -244,14 +279,24 @@ pub fn apply(mut state: ObservatoryState, event: EventEnvelope) -> ObservatorySt
             if matches!(phase, ExecutionPhase::Error | ExecutionPhase::TimedOut) {
                 push_attention(
                     &mut state,
-                    AttentionItem {
+                    attention_item(
                         execution_id,
-                        priority: AttentionPriority::Critical,
-                        reason: error_classification.unwrap_or_else(|| "execution_error".into()),
-                        occurred_at: event.occurred_at,
-                        dismissed: false,
-                        interrupted: false,
-                    },
+                        AttentionPriority::Critical,
+                        error_classification.unwrap_or_else(|| "execution_error".into()),
+                        event.occurred_at,
+                        false,
+                    ),
+                );
+            } else if phase == ExecutionPhase::Finished {
+                push_attention(
+                    &mut state,
+                    attention_item(
+                        execution_id,
+                        AttentionPriority::Low,
+                        "execution_finished".into(),
+                        event.occurred_at,
+                        false,
+                    ),
                 );
             }
         }
@@ -305,27 +350,55 @@ pub fn apply(mut state: ObservatoryState, event: EventEnvelope) -> ObservatorySt
                 },
             );
         }
-        EventPayload::PermissionResolved { .. } => {
+        EventPayload::PermissionResolved {
+            reason_code,
+            outcome,
+            ..
+        } => {
+            let mut wait_reasons = vec![reason_code.clone()];
             if let Some(node) = state.nodes.get_mut(&execution_id) {
+                wait_reasons.extend(node.permission_reason.take());
                 node.permission_waiting = false;
-                node.permission_reason = None;
                 node.last_cursor = cursor;
             }
-            state
-                .attention
-                .retain(|item| item.execution_id != execution_id);
+            // Only this execution's permission-wait item (High) is resolved;
+            // its reroute, error and other items stay on the shelf.
+            state.attention.retain(|item| {
+                item.execution_id != execution_id
+                    || item.priority != AttentionPriority::High
+                    || !wait_reasons.contains(&item.reason)
+            });
+            if outcome == PermissionOutcome::Denied {
+                push_attention(
+                    &mut state,
+                    attention_item(
+                        execution_id,
+                        AttentionPriority::Critical,
+                        "permission_denied".into(),
+                        event.occurred_at,
+                        false,
+                    ),
+                );
+            }
         }
-        EventPayload::ModelRerouted { reason, .. } => push_attention(
-            &mut state,
-            AttentionItem {
-                execution_id,
-                priority: AttentionPriority::Medium,
-                reason,
-                occurred_at: event.occurred_at,
-                dismissed: false,
-                interrupted: false,
-            },
-        ),
+        EventPayload::ModelRerouted {
+            to_model, reason, ..
+        } => {
+            if let Some(node) = state.nodes.get_mut(&execution_id) {
+                node.model_rerouted_to = Some(to_model);
+            }
+            push_attention(
+                &mut state,
+                AttentionItem {
+                    execution_id,
+                    priority: AttentionPriority::Medium,
+                    reason,
+                    occurred_at: event.occurred_at,
+                    dismissed: false,
+                    interrupted: false,
+                },
+            )
+        }
         EventPayload::TopologyAttestationRejected { reason } => push_attention(
             &mut state,
             AttentionItem {
@@ -339,16 +412,53 @@ pub fn apply(mut state: ObservatoryState, event: EventEnvelope) -> ObservatorySt
         ),
         EventPayload::StreamReset { reason } => {
             state.integrity = IntegrityState::Stale;
-            state.last_error = Some(reason);
+            state.last_error = Some(reason.clone());
+            push_attention(
+                &mut state,
+                attention_item(
+                    execution_id,
+                    AttentionPriority::High,
+                    reason,
+                    event.occurred_at,
+                    false,
+                ),
+            );
         }
         EventPayload::StreamGap { reason, .. } => {
             state.integrity = IntegrityState::Gap;
-            state.last_error = Some(reason);
+            state.last_error = Some(reason.clone());
+            push_attention(
+                &mut state,
+                attention_item(
+                    execution_id,
+                    AttentionPriority::High,
+                    reason,
+                    event.occurred_at,
+                    true,
+                ),
+            );
         }
     }
 
     enforce_caps(&mut state);
     state
+}
+
+fn attention_item(
+    execution_id: String,
+    priority: AttentionPriority,
+    reason: String,
+    occurred_at: String,
+    interrupted: bool,
+) -> AttentionItem {
+    AttentionItem {
+        execution_id,
+        priority,
+        reason,
+        occurred_at,
+        dismissed: false,
+        interrupted,
+    }
 }
 
 fn push_attention(state: &mut ObservatoryState, item: AttentionItem) {
@@ -548,6 +658,227 @@ mod tests {
             edges: vec![],
             attention: vec![],
         }
+    }
+
+    #[test]
+    fn model_reroute_records_the_new_model_and_the_attention_item() {
+        let state = apply(ObservatoryState::default(), admitted(1, "a"));
+        let mut rerouted = admitted(2, "a");
+        rerouted.kind = EventKind::ModelRerouted;
+        rerouted.payload = EventPayload::ModelRerouted {
+            from_model: "glm-5.4".into(),
+            to_model: "claude-sonnet-5-5".into(),
+            reason: "route unhealthy".into(),
+        };
+        let state = apply(state, rerouted);
+        assert_eq!(
+            state.nodes["a"].model_rerouted_to.as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(state.attention.len(), 1);
+        assert_eq!(state.attention[0].reason, "route unhealthy");
+    }
+
+    fn payload_event(cursor: u64, id: &str, payload: EventPayload) -> EventEnvelope {
+        let mut event = admitted(cursor, id);
+        event.payload = payload;
+        event
+    }
+
+    fn priority_of(state: &ObservatoryState, reason: &str) -> Option<AttentionPriority> {
+        state
+            .attention
+            .iter()
+            .find(|item| item.reason == reason)
+            .map(|item| item.priority)
+    }
+
+    #[test]
+    fn denied_permission_is_critical_and_keeps_the_reroute_item() {
+        let mut state = apply(ObservatoryState::default(), admitted(1, "a"));
+        state = apply(
+            state,
+            payload_event(
+                2,
+                "a",
+                EventPayload::ModelRerouted {
+                    from_model: "m1".into(),
+                    to_model: "m2".into(),
+                    reason: "route unhealthy".into(),
+                },
+            ),
+        );
+        state = apply(
+            state,
+            payload_event(
+                3,
+                "a",
+                EventPayload::PermissionWaiting {
+                    reason_code: "fs_write".into(),
+                },
+            ),
+        );
+        assert_eq!(
+            priority_of(&state, "fs_write"),
+            Some(AttentionPriority::High)
+        );
+        state = apply(
+            state,
+            payload_event(
+                4,
+                "a",
+                EventPayload::PermissionResolved {
+                    reason_code: "fs_write".into(),
+                    outcome: PermissionOutcome::Denied,
+                    duration_millis: 5,
+                },
+            ),
+        );
+        assert_eq!(priority_of(&state, "fs_write"), None);
+        assert_eq!(
+            priority_of(&state, "permission_denied"),
+            Some(AttentionPriority::Critical)
+        );
+        assert_eq!(
+            priority_of(&state, "route unhealthy"),
+            Some(AttentionPriority::Medium)
+        );
+        assert_eq!(state.attention.len(), 2);
+    }
+
+    #[test]
+    fn approved_permission_removes_only_its_wait_item() {
+        let mut state = apply(ObservatoryState::default(), admitted(1, "a"));
+        for (cursor, id, code) in [(2, "a", "fs_write"), (3, "b", "net")] {
+            state = apply(
+                state,
+                payload_event(
+                    cursor,
+                    id,
+                    EventPayload::PermissionWaiting {
+                        reason_code: code.into(),
+                    },
+                ),
+            );
+        }
+        state = apply(
+            state,
+            payload_event(
+                4,
+                "a",
+                EventPayload::PermissionResolved {
+                    reason_code: "fs_write".into(),
+                    outcome: PermissionOutcome::Approved,
+                    duration_millis: 5,
+                },
+            ),
+        );
+        assert_eq!(state.attention.len(), 1);
+        assert_eq!(state.attention[0].execution_id, "b");
+    }
+
+    #[test]
+    fn phase_finish_daemon_and_stream_events_raise_their_sources() {
+        let mut state = apply(ObservatoryState::default(), admitted(1, "a"));
+        state = apply(
+            state,
+            payload_event(
+                2,
+                "a",
+                EventPayload::ExecutionPhaseChanged {
+                    from_phase: ExecutionPhase::Admitted,
+                    to_phase: ExecutionPhase::Error,
+                },
+            ),
+        );
+        assert_eq!(
+            priority_of(&state, "execution_error"),
+            Some(AttentionPriority::Critical)
+        );
+
+        state = apply(state, admitted(3, "b"));
+        state = apply(
+            state,
+            payload_event(
+                4,
+                "b",
+                EventPayload::ExecutionFinished {
+                    phase: ExecutionPhase::Finished,
+                    duration_millis: 9,
+                    error_classification: None,
+                },
+            ),
+        );
+        assert_eq!(
+            priority_of(&state, "execution_finished"),
+            Some(AttentionPriority::Low)
+        );
+
+        state = apply(
+            state,
+            payload_event(
+                5,
+                "",
+                EventPayload::DaemonStarted {
+                    version: "1".into(),
+                },
+            ),
+        );
+        assert_eq!(
+            priority_of(&state, "daemon_started"),
+            Some(AttentionPriority::Info)
+        );
+
+        state = apply(
+            state,
+            payload_event(
+                6,
+                "",
+                EventPayload::StreamReset {
+                    reason: "reset".into(),
+                },
+            ),
+        );
+        let reset = state
+            .attention
+            .iter()
+            .find(|i| i.reason == "reset")
+            .unwrap();
+        assert_eq!(reset.priority, AttentionPriority::High);
+        assert!(!reset.interrupted);
+
+        state = apply(
+            state,
+            payload_event(
+                7,
+                "",
+                EventPayload::StreamGap {
+                    from_cursor: "6".into(),
+                    to_cursor: "7".into(),
+                    reason: "dropped".into(),
+                },
+            ),
+        );
+        let gap = state
+            .attention
+            .iter()
+            .find(|i| i.reason == "dropped")
+            .unwrap();
+        assert_eq!(gap.priority, AttentionPriority::High);
+        assert!(gap.interrupted);
+    }
+
+    #[test]
+    fn cursor_jump_raises_an_interrupted_high_item() {
+        let state = apply(ObservatoryState::default(), admitted(1, "a"));
+        let state = apply(state, admitted(5, "b"));
+        let gap = state
+            .attention
+            .iter()
+            .find(|item| item.reason.starts_with("event gap"))
+            .expect("cursor jump raises attention");
+        assert_eq!(gap.priority, AttentionPriority::High);
+        assert!(gap.interrupted);
     }
 
     #[test]

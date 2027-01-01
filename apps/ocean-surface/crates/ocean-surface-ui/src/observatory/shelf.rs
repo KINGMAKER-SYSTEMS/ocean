@@ -86,6 +86,24 @@ pub fn attention_shelf(items: &[AttentionItem]) -> AttentionShelf {
     }
 }
 
+/// Marks the attention item for `execution_id` and `reason` dismissed so it
+/// leaves the shelf and the `+N more` count (contract §4.3). Only the client
+/// state changes; the execution is untouched. The item stays in `attention`
+/// until the reducer replaces it: an event that raises the same condition
+/// again pushes a fresh, undismissed item, so the shelf shows it again.
+/// Returns whether an active item matched.
+pub fn dismiss_attention(items: &mut [AttentionItem], execution_id: &str, reason: &str) -> bool {
+    let mut matched = false;
+    for item in items
+        .iter_mut()
+        .filter(|item| item.execution_id == execution_id && item.reason == reason)
+    {
+        matched |= !item.dismissed;
+        item.dismissed = true;
+    }
+    matched
+}
+
 fn priority_rank(priority: AttentionPriority) -> u8 {
     match priority {
         AttentionPriority::Critical => 0,
@@ -265,6 +283,75 @@ mod tests {
         assert_eq!(ids[0], "exec-13");
         assert_eq!(ids[9], "exec-4");
         assert!(!ids.contains(&"exec-3"));
+    }
+
+    #[test]
+    fn dismissing_one_of_three_leaves_two_and_a_new_error_shows_it_again() {
+        let mut state = ObservatoryState::default();
+        for step in 0..3 {
+            let id = format!("exec-{}", step + 1);
+            state = apply(state, admitted(step * 2 + 1, &id));
+            state = apply(state, errored(step * 2 + 2, &id));
+        }
+        assert_eq!(attention_shelf(&state.attention).visible.len(), 3);
+
+        assert!(dismiss_attention(
+            &mut state.attention,
+            "exec-2",
+            "execution_error"
+        ));
+        let shelf = attention_shelf(&state.attention);
+        let ids: Vec<&str> = shelf
+            .visible
+            .iter()
+            .map(|item| item.execution_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["exec-3", "exec-1"]);
+        assert_eq!(shelf.hidden, 0);
+        // Nothing but the flag changed: the execution is still there.
+        assert!(state.nodes.contains_key("exec-2"));
+        // A second dismissal of the same item matches nothing.
+        assert!(!dismiss_attention(
+            &mut state.attention,
+            "exec-2",
+            "execution_error"
+        ));
+
+        // Next contiguous cursor: a jump would also raise a gap item.
+        state = apply(state, errored(7, "exec-2"));
+        let ids: Vec<String> = attention_shelf(&state.attention)
+            .visible
+            .iter()
+            .map(|item| item.execution_id.clone())
+            .collect();
+        assert_eq!(ids, vec!["exec-2", "exec-3", "exec-1"]);
+    }
+
+    #[test]
+    fn dismissing_frees_a_slot_and_lowers_the_more_count() {
+        let mut items: Vec<AttentionItem> = (0..12)
+            .map(|index| {
+                item(
+                    &format!("exec-{index}"),
+                    AttentionPriority::High,
+                    &format!("2026-12-30T00:00:{index:02}Z"),
+                )
+            })
+            .collect();
+        assert_eq!(attention_shelf(&items).hidden, 2);
+        assert!(dismiss_attention(
+            &mut items,
+            "exec-11",
+            "permission_waiting"
+        ));
+        let shelf = attention_shelf(&items);
+        assert_eq!(shelf.visible.len(), 10);
+        assert_eq!(shelf.hidden, 1);
+        assert!(!dismiss_attention(
+            &mut items,
+            "missing",
+            "permission_waiting"
+        ));
     }
 
     fn admitted(cursor: u64, id: &str) -> EventEnvelope {

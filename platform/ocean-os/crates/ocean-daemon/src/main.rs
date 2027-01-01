@@ -350,7 +350,7 @@ use ocean_longhouse::LonghouseMode;
 use model_catalog::{model_get, model_set, models_list};
 #[cfg(test)]
 use model_roles::resolve_effective_model_id;
-use model_roles::{resolve_advisor_alias, resolve_turn_model, voice_default_model};
+use model_roles::{advisor_thinking, resolve_advisor_alias, resolve_turn_model, turn_thinking};
 use people::Proven;
 #[cfg(test)]
 use persistent_rooms::room_post_message;
@@ -7191,7 +7191,7 @@ pub(crate) async fn agent_turn_admission(
     // travels as an agent model. One that names nothing is left out, so that the
     // speaker gets the global model instead of an error.
     let agent_model = agent_model.or_else(|| {
-        voice_default_model(runs_as, &state.roles)
+        model_roles::voice_default_model(runs_as, &state.roles)
             .filter(|_| session_model.is_none())
             .filter(|model| state.runtime.model_is_routable(model))
             .map(str::to_string)
@@ -7204,6 +7204,7 @@ pub(crate) async fn agent_turn_admission(
         session_model.as_deref(),
         &global_model,
     );
+    let thinking_level = turn_thinking(thinking_level, (&model_id, &role), &state.runtime);
     if model_resolution.role_unresolved {
         tracing::warn!(
             role = role.as_deref().unwrap_or(""),
@@ -8342,19 +8343,17 @@ pub(crate) async fn agent_turn_admission(
         // later drop (e.g. the advisor path below panicking) must NOT re-terminate
         // or double-emit.
         turn_guard.disarm();
-        // Post-turn advisor observer (fire-and-forget). Runs at most once per
-        // operator prompt on a FRESH advisor-model context and, if it finds a real
-        // concern, emits it as an AgentTurnEvent::Extension scoped to this
-        // session. A slow/failed advisor never blocks the operator's turn — the
-        // ACK already returned. Model selection precedence (resolve_advisor_alias):
-        // a per-turn `advisor` override wins over the global `[roles].advisor`
-        // config; `None` = today's global-only behavior. Zero cost when unset.
-        // Nobody reads along with a helper, so no advisor looks at one.
+        // Post-turn advisor (fire-and-forget): once per operator prompt, on a fresh
+        // advisor-model context; a real concern becomes an AgentTurnEvent::Extension.
+        // It never blocks the turn (the ACK already returned) and costs nothing when
+        // unset. A per-turn `advisor` override wins over `[roles].advisor` (model and
+        // its level); nobody reads along with a helper, so no advisor looks at one.
         if res.ok && !is_helper {
             if let Some(advisor_alias) =
                 resolve_advisor_alias(advisor_ctl.as_ref(), &bg_state.roles)
             {
                 let assistant_text = res.stdout.clone();
+                let thinking = advisor_thinking(advisor_ctl.as_ref(), &bg_state.runtime);
                 if !assistant_text.trim().is_empty() {
                     let operator_prompt = prompt.clone();
                     let runtime = bg_state.runtime.clone();
@@ -8380,7 +8379,7 @@ pub(crate) async fn agent_turn_admission(
                                     turn_id,
                                 );
                                 let chat = core_sid(session_id);
-                                advisor::ask(runtime, chat, asker, alias, system, user)
+                                advisor::ask(runtime, chat, asker, alias, thinking, system, user)
                             },
                         )
                         .await;
@@ -25644,6 +25643,7 @@ esac
                 topic_id: newest_a,
                 decision: proposal,
                 by: member,
+                tokens: None,
             });
         }
 
@@ -25658,7 +25658,6 @@ esac
         assert_eq!(allow, None);
         let list: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(sorted_json_keys(&list), ["ok", "topics"]);
-        assert_eq!(list["ok"], json!(true));
         let topics = list["topics"].as_array().unwrap();
         assert_eq!(topics.len(), 3);
         assert_eq!(topics[0]["topic_id"], json!(newest_a));

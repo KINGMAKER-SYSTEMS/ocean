@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use ocean_agent_sdk::{
     AbortReason, AgentRole, ConveneTrigger, Federation, LonghouseEvent, LonghouseMember, Mark,
-    MarkKind, ProposalTally,
+    MarkKind, ProposalTally, TopicTokens,
 };
 // OCEAN-229: the unforgeable-token primitive shared with OCEAN-185 permission
 // decision tokens. `mint_decision_token` draws ~244 bits from the OS CSPRNG;
@@ -45,6 +45,7 @@ use crate::evidence::{ConvergenceBasis, ReviewerCredential};
 use crate::planner::{EscalationReason, PlanOutcome, ReviewAction, ReviewPlanner};
 use crate::quorum::{QuorumConfig, QuorumEngine, QuorumOutcome, QuorumRule};
 use crate::replay::{RecordedMark, RecordedMarkKind, RecordedReviewer, Recording};
+use crate::tokens::{Asked, TokenTally};
 
 /// A request to convene a council on a question.
 #[derive(Debug, Clone)]
@@ -147,7 +148,7 @@ trait CouncilHandle: Clone + Send + Sync {
     fn model_id(&self) -> &str;
     fn correlation_group(&self) -> String;
     fn has_credential(&self) -> bool;
-    async fn ask(&self, system: &str, user: &str) -> Option<String>;
+    async fn ask(&self, system: &str, user: &str) -> Option<Asked>;
 }
 
 #[async_trait]
@@ -164,8 +165,8 @@ impl CouncilHandle for ModelHandle {
         ModelHandle::has_credential(self)
     }
 
-    async fn ask(&self, system: &str, user: &str) -> Option<String> {
-        ModelHandle::ask(self, system, user).await
+    async fn ask(&self, system: &str, user: &str) -> Option<Asked> {
+        ModelHandle::ask_counted(self, system, user).await
     }
 }
 
@@ -350,6 +351,8 @@ where
             ),
         }
     }
+    // Everything the workers' model calls report, kept for the topic's end event.
+    let tally = TokenTally::default();
     let mut proposals: HashMap<Uuid, String> = HashMap::new();
     // proposal_id -> author agent_id, so endorse/inhibit can target by proposal.
     let mut proposal_by_author: HashMap<Uuid, Uuid> = HashMap::new();
@@ -362,6 +365,7 @@ where
         emit(LonghouseEvent::Aborted {
             topic_id,
             reason: AbortReason::Timeout,
+            tokens: Some(tally.total()),
         });
         emit(LonghouseEvent::TopicClosed { topic_id });
         return ConveneOutcome {
@@ -387,7 +391,7 @@ where
         .collect();
 
     // Fire all proposal calls concurrently — they're independent.
-    let proposal_results = run_round(&workers, proposal_prompts, ROUND1_SYSTEM).await;
+    let proposal_results = run_round(&workers, &tally, proposal_prompts, ROUND1_SYSTEM).await;
 
     // TASK-7 pre-registration consolidation: semantically duplicate answers
     // must not enter the engine as rival hypotheses — a unanimous council that
@@ -500,6 +504,7 @@ where
         emit(LonghouseEvent::Aborted {
             topic_id,
             reason: AbortReason::Split,
+            tokens: Some(tally.total()),
         });
         emit(LonghouseEvent::TopicClosed { topic_id });
         return ConveneOutcome {
@@ -562,7 +567,8 @@ where
                     if engine.is_converged() || clock.now_ms() >= deadline_ms {
                         break;
                     }
-                    let answer = workers[idx].handle.ask(ROUND2_SYSTEM, &prompt).await;
+                    let answer =
+                        ask_counted(&workers[idx].handle, &tally, ROUND2_SYSTEM, &prompt).await;
                     let Some(answer) = answer else { continue };
                     let now = clock.now_ms();
                     let Some(vote) = parse_vote(&answer, &proposal_ids) else {
@@ -635,7 +641,8 @@ where
                                     .map(|(idx, _)| (idx, rival_user(&req.question, &projection)))
                                     .collect();
                                 budget_remaining -= prompts.len() as f64;
-                                let results = run_round(&workers, prompts, RIVAL_SYSTEM).await;
+                                let results =
+                                    run_round(&workers, &tally, prompts, RIVAL_SYSTEM).await;
                                 let returned: Vec<(usize, String)> = results
                                     .into_iter()
                                     .filter_map(|(idx, answer)| answer.map(|a| (idx, a)))
@@ -738,7 +745,8 @@ where
                         let own = proposal_by_author.get(&reviewer).copied();
                         let prompt =
                             round2_user(&req.question, &projection, &proposal_ids, own, round);
-                        let Some(answer) = workers[idx].handle.ask(ROUND2_SYSTEM, &prompt).await
+                        let Some(answer) =
+                            ask_counted(&workers[idx].handle, &tally, ROUND2_SYSTEM, &prompt).await
                         else {
                             continue;
                         };
@@ -774,7 +782,8 @@ where
                             leader,
                             runner_up,
                         );
-                        let Some(answer) = workers[idx].handle.ask(ROUND2_SYSTEM, &prompt).await
+                        let Some(answer) =
+                            ask_counted(&workers[idx].handle, &tally, ROUND2_SYSTEM, &prompt).await
                         else {
                             continue;
                         };
@@ -825,7 +834,8 @@ where
                         let text = proposals.get(&proposal).cloned().unwrap_or_default();
                         let prompt = evidence_user(&req.question, &text);
                         if let Some(answer) =
-                            workers[idx].handle.ask(EVIDENCE_SYSTEM, &prompt).await
+                            ask_counted(&workers[idx].handle, &tally, EVIDENCE_SYSTEM, &prompt)
+                                .await
                         {
                             evidence_notes.push(emit_evidence(
                                 topic_id, author, proposal, &answer, &mut emit,
@@ -840,7 +850,7 @@ where
     // The exhausted lone-proposal escalation terminates here, directly:
     // by construction it never reaches force_resolve or any ConvergenceBasis.
     if let Some(abort) = direct_abort {
-        emit(abort.event(topic_id));
+        emit(abort.event(topic_id, tally.total()));
         emit(LonghouseEvent::TopicClosed { topic_id });
         let now = clock.now_ms();
         return ConveneOutcome {
@@ -863,7 +873,11 @@ where
     let decision = match resolve_engine(&mut engine, now, deadline_ms) {
         ResolutionOutcome::Committed(decision) => Some(decision),
         ResolutionOutcome::Aborted(reason) => {
-            emit(LonghouseEvent::Aborted { topic_id, reason });
+            emit(LonghouseEvent::Aborted {
+                topic_id,
+                reason,
+                tokens: Some(tally.total()),
+            });
             None
         }
     };
@@ -911,6 +925,7 @@ where
                     topic_id,
                     decision,
                     by: firekeeper_id,
+                    tokens: Some(tally.total()),
                 });
             }
             Err(err) => {
@@ -927,6 +942,7 @@ where
                 emit(LonghouseEvent::Aborted {
                     topic_id,
                     reason: AbortReason::Split,
+                    tokens: Some(tally.total()),
                 });
             }
         }
@@ -1096,6 +1112,7 @@ where
 /// these calls. A `None` answer means that worker did not contribute.
 async fn run_round<H: CouncilHandle>(
     workers: &[Worker<H>],
+    tally: &TokenTally,
     prompts: Vec<(usize, String)>,
     system: &str,
 ) -> Vec<(usize, Option<String>)> {
@@ -1103,11 +1120,24 @@ async fn run_round<H: CouncilHandle>(
         let handle = workers[idx].handle.clone();
         let system = system.to_string();
         async move {
-            let answer = handle.ask(&system, &user).await;
+            let answer = ask_counted(&handle, tally, &system, &user).await;
             (idx, answer)
         }
     });
     futures::future::join_all(futures).await
+}
+
+/// One worker turn: the answer text, with the reported usage added to the topic.
+async fn ask_counted<H: CouncilHandle>(
+    handle: &H,
+    tally: &TokenTally,
+    system: &str,
+    user: &str,
+) -> Option<String> {
+    let asked = handle.ask(system, user).await?;
+    tally.add(asked.reported);
+    // An answer without text still cost tokens, but it is no answer.
+    (!asked.text.is_empty()).then_some(asked.text)
 }
 
 /// Stable reviewer order with one representative from every distinct
@@ -1157,11 +1187,15 @@ enum DirectAbort {
 }
 
 impl DirectAbort {
-    fn event(self, topic_id: Uuid) -> LonghouseEvent {
+    fn event(self, topic_id: Uuid, tokens: TopicTokens) -> LonghouseEvent {
         let reason = match self {
             Self::InsufficientAlternatives => AbortReason::InsufficientAlternatives,
         };
-        LonghouseEvent::Aborted { topic_id, reason }
+        LonghouseEvent::Aborted {
+            topic_id,
+            reason,
+            tokens: Some(tokens),
+        }
     }
 }
 
@@ -1785,6 +1819,8 @@ mod tests {
         Text(&'static str),
         Endorse(&'static str),
         Inhibit(&'static str),
+        /// Answered without text.
+        Empty,
         None,
     }
 
@@ -1804,6 +1840,7 @@ mod tests {
                         "proposal {proposal:?} absent from prompt:\n{user}"
                     ))
                 )),
+                Self::Empty => Some(String::new()),
                 Self::None => None,
             }
         }
@@ -1831,9 +1868,18 @@ mod tests {
         group: String,
         replies: Arc<Mutex<VecDeque<ScriptedReply>>>,
         calls: Arc<Mutex<Vec<ScriptedCall>>>,
+        /// Usage this worker reports with each answer; `None` reports nothing.
+        usage: Option<(u64, u64)>,
+        /// Every usage this handle reported, shared across clones.
+        reported: Arc<Mutex<Vec<(u64, u64)>>>,
     }
 
     impl ScriptedHandle {
+        fn with_usage(mut self, input: u64, output: u64) -> Self {
+            self.usage = Some((input, output));
+            self
+        }
+
         fn new(
             alias: &str,
             group: &str,
@@ -1845,6 +1891,8 @@ mod tests {
                 group: group.to_owned(),
                 replies: Arc::new(Mutex::new(replies.into_iter().collect())),
                 calls: Arc::clone(calls),
+                usage: None,
+                reported: Arc::default(),
             }
         }
     }
@@ -1863,18 +1911,26 @@ mod tests {
             true
         }
 
-        async fn ask(&self, system: &str, user: &str) -> Option<String> {
+        async fn ask(&self, system: &str, user: &str) -> Option<Asked> {
             self.calls.lock().unwrap().push(ScriptedCall {
                 alias: self.alias.clone(),
                 system: system.to_owned(),
                 user: user.to_owned(),
             });
-            self.replies
+            let text = self
+                .replies
                 .lock()
                 .unwrap()
                 .pop_front()
                 .unwrap_or(ScriptedReply::None)
-                .render(user)
+                .render(user)?;
+            if let Some(usage) = self.usage {
+                self.reported.lock().unwrap().push(usage);
+            }
+            Some(Asked {
+                text,
+                reported: self.usage,
+            })
         }
     }
 
@@ -1968,6 +2024,126 @@ mod tests {
     }
 
     // ---- TASK-5: full convene acquire-loop integration ---------------------
+
+    #[tokio::test]
+    async fn converged_and_topic_tokens_total_what_workers_reported() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let a = ScriptedHandle::new("a", "group-a", [ScriptedReply::Text("Proposal A")], &calls)
+            .with_usage(100, 11);
+        let b = ScriptedHandle::new(
+            "b",
+            "group-b",
+            [ScriptedReply::None, ScriptedReply::Text("Proposal B")],
+            &calls,
+        )
+        .with_usage(40, 5);
+        // Reports no usage: its answers count for nothing and are not guessed.
+        let c = ScriptedHandle::new(
+            "c",
+            "group-c",
+            [
+                ScriptedReply::None,
+                ScriptedReply::Text("PASS"),
+                ScriptedReply::Endorse("Proposal A"),
+            ],
+            &calls,
+        );
+        let reported = [a.reported.clone(), b.reported.clone(), c.reported.clone()];
+        let default = SequentialEvidenceConfig::default();
+        let evidence = SequentialEvidenceConfig::new(
+            default.target_error(),
+            default.default_reliability(),
+            default.correlation_cap(),
+            1.0,
+            default.decision_loss(),
+        )
+        .unwrap();
+        let req = sequential_request(&["a", "b", "c"], evidence, 3, 10_000);
+        let mut events = Vec::new();
+
+        let outcome = convene_with_resolver(
+            req,
+            &FixedClock(0),
+            |event| events.push(event),
+            scripted_resolver(vec![a, b, c]),
+        )
+        .await;
+
+        let all: Vec<(u64, u64)> = reported
+            .iter()
+            .flat_map(|log| log.lock().unwrap().clone())
+            .collect();
+        assert!(all.len() >= 2, "a and b each answered at least once");
+        let expected = TopicTokens {
+            input: all.iter().map(|(i, _)| i).sum(),
+            output: all.iter().map(|(_, o)| o).sum(),
+            calls: all.len() as u64,
+        };
+        assert!(expected.input >= 140 && expected.output >= 16);
+        let converged = events.iter().find_map(|event| match event {
+            LonghouseEvent::Converged { tokens, .. } => Some(*tokens),
+            _ => None,
+        });
+        assert_eq!(converged, Some(Some(expected)));
+
+        let mut registry = crate::registry::LonghouseRegistry::new();
+        for event in &events {
+            registry.ingest(event);
+        }
+        assert_eq!(
+            registry.topic(&outcome.topic_id).unwrap().tokens,
+            Some(expected)
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_answer_with_reported_usage_is_counted_but_is_no_answer() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let handles = vec![
+            ScriptedHandle::new("a", "group-a", [ScriptedReply::Empty], &calls).with_usage(50, 20),
+        ];
+        let req = sequential_request(&["a"], SequentialEvidenceConfig::default(), 3, 10_000);
+        let mut events = Vec::new();
+        convene_with_resolver(
+            req,
+            &FixedClock(0),
+            |event| events.push(event),
+            scripted_resolver(handles),
+        )
+        .await;
+        assert!(events
+            .iter()
+            .all(|event| !matches!(event, LonghouseEvent::Converged { .. })));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LonghouseEvent::Aborted { tokens: Some(t), .. }
+                if *t == TopicTokens { input: 50, output: 20, calls: 1 }
+        )));
+    }
+
+    #[tokio::test]
+    async fn aborted_topic_event_carries_zero_tokens_when_nothing_reported() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let handles = vec![ScriptedHandle::new(
+            "a",
+            "group-a",
+            [ScriptedReply::None],
+            &calls,
+        )];
+        let req = sequential_request(&["a"], SequentialEvidenceConfig::default(), 3, 10_000);
+        let mut events = Vec::new();
+        convene_with_resolver(
+            req,
+            &FixedClock(0),
+            |event| events.push(event),
+            scripted_resolver(handles),
+        )
+        .await;
+        assert!(events.iter().any(|event| matches!(
+            event,
+            LonghouseEvent::Aborted { tokens: Some(t), .. } if *t == TopicTokens::default()
+        )));
+    }
 
     #[tokio::test]
     async fn lone_proposal_generates_rival_resumes_and_converges() {
@@ -3226,12 +3402,13 @@ mod tests {
     #[test]
     fn insufficient_alternatives_never_flows_through_force_resolve() {
         let topic_id = uid(99);
-        let event = DirectAbort::InsufficientAlternatives.event(topic_id);
+        let event = DirectAbort::InsufficientAlternatives.event(topic_id, TopicTokens::default());
         assert!(matches!(
             event,
             LonghouseEvent::Aborted {
                 topic_id: emitted_topic,
                 reason: AbortReason::InsufficientAlternatives,
+            ..
             } if emitted_topic == topic_id
         ));
         assert_eq!(

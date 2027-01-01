@@ -1218,6 +1218,15 @@ pub struct ProposalTally {
     pub net_weight: f32,
 }
 
+/// Tokens the model calls of one topic reported. `calls` counts only the calls
+/// that reported usage; a call without usage adds nothing and is not guessed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicTokens {
+    pub input: u64,
+    pub output: u64,
+    pub calls: u64,
+}
+
 /// Why a topic closed without a single converged answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1305,9 +1314,18 @@ pub enum LonghouseEvent {
         decision: Uuid,
         /// Who signed the call (for the immutable decision log).
         by: Uuid,
+        /// Tokens the council's model calls reported for this topic.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens: Option<TopicTokens>,
     },
     /// The topic ended without a converged answer.
-    Aborted { topic_id: Uuid, reason: AbortReason },
+    Aborted {
+        topic_id: Uuid,
+        reason: AbortReason,
+        /// Tokens the council's model calls reported for this topic.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens: Option<TopicTokens>,
+    },
     /// The topic closed; titles return to escrow, the room dims.
     TopicClosed { topic_id: Uuid },
     /// Steward heartbeat about a department's automation/cron runs. Lets the deck

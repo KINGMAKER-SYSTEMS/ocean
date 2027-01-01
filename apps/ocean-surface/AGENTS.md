@@ -378,6 +378,23 @@ The web proxy reads the daemon-minted private observer token immediately
 before each upstream request and injects it server-side. Never expose that
 token to browser code, bundle it, or cache it in client storage.
 
+In Gap or Stale the integrity strip leads with the `DEGRADED_BANNER` copy and
+a "Request fresh snapshot" button, and both replay controls disable through the
+pure `observatory/floor_body.rs::replay_disabled` (also disabled on an empty
+floor); test it with `cargo test -p ocean-surface-ui observatory::floor_body`.
+
+The semantic list orders, nests, groups and caps rows in the pure
+`observatory/semantic_list.rs::build_semantic_layout` (roots newest first,
+children nested, all-terminal trees under "Completed", 500-row cap with an
+aggregate row); test it with `cargo test -p ocean-surface-ui observatory::semantic_list`.
+
+The inspector shows full details only for executions the list keeps as rows; a
+selected execution past the cap renders the §6.3 aggregate-view notice instead
+(`observatory/inspector/aggregate.rs::is_in_aggregate_view`, layout computed
+only while the inspector is open); test it with `cargo test -p ocean-surface-ui observatory::inspector`.
+
+Each shelf item has a Dismiss control. It sets `dismissed` on that item in client state through the pure `observatory/shelf.rs::dismiss_attention` (the execution is unchanged), and the reducer's next event for the same condition replaces it with a fresh item that shows again; test it with `cargo test -p ocean-surface-ui observatory::shelf`.
+
 Run `cargo test -p ocean-surface-ui observatory::scene::tests` to check
 station labels, phase classes, status colors, proxy positioning, and cubicle
 outlines without a browser or canvas.
