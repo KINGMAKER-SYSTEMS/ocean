@@ -383,6 +383,11 @@ The semantic list orders, nests, groups and caps rows in the pure
 children nested, all-terminal trees under "Completed", 500-row cap with an
 aggregate row); test it with `cargo test -p ocean-surface-ui observatory::semantic_list`.
 
+The inspector shows full details only for executions the list keeps as rows; a
+selected execution past the cap renders the §6.3 aggregate-view notice instead
+(`observatory/inspector/aggregate.rs::is_in_aggregate_view`, layout computed
+only while the inspector is open); test it with `cargo test -p ocean-surface-ui observatory::inspector`.
+
 Each shelf item has a Dismiss control. It sets `dismissed` on that item in client state through the pure `observatory/shelf.rs::dismiss_attention` (the execution is unchanged), and the reducer's next event for the same condition replaces it with a fresh item that shows again; test it with `cargo test -p ocean-surface-ui observatory::shelf`.
 
 Run `cargo test -p ocean-surface-ui observatory::scene::tests` to check
