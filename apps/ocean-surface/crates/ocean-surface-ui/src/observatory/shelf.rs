@@ -317,7 +317,8 @@ mod tests {
             "execution_error"
         ));
 
-        state = apply(state, errored(20, "exec-2"));
+        // Next contiguous cursor: a jump would also raise a gap item.
+        state = apply(state, errored(7, "exec-2"));
         let ids: Vec<String> = attention_shelf(&state.attention)
             .visible
             .iter()
