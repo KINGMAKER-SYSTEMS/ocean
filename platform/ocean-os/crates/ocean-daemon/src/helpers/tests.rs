@@ -1145,7 +1145,11 @@ async fn a_note_is_refused_to_a_session_that_the_sender_cannot_reach() {
         ),
         (
             args(json!({ "note": "n", "session_id": "nobody" })),
-            "no helper and no sender",
+            "no session has the id \"nobody\"",
+        ),
+        (
+            args(json!({ "note": "n", "session_id": stranger })),
+            "no session has the id",
         ),
         (
             args(json!({ "note": long })),
@@ -1168,6 +1172,15 @@ async fn a_note_is_refused_to_a_session_that_the_sender_cannot_reach() {
     assert!(notes_of(&fixture, helper).await.is_empty());
     assert!(notes_of(&fixture, stranger).await.is_empty());
     assert_eq!(fixture.tasks().await.len(), 1);
+}
+
+/// A session that exists and is neither a helper of the chat nor its sender.
+async fn an_unrelated_session(fixture: &Fixture) -> SessionId {
+    let other = SessionId::new_v4();
+    fixture.sends(vec![], |_| Answer::Says("done"));
+    fixture.start(json!({ "session_id": other })).await;
+    fixture.is_free(other).await;
+    other
 }
 
 /// A note to a session that is neither a helper nor the sender, with a turn that can be
@@ -1211,7 +1224,7 @@ async fn a_note_to_a_stranger(fixture: &Fixture, stranger: SessionId, answer: Op
 #[tokio::test]
 async fn a_note_to_a_stranger_is_saved_only_when_a_person_allows_it() {
     let fixture = Fixture::new().await;
-    let stranger = SessionId::new_v4();
+    let stranger = an_unrelated_session(&fixture).await;
     a_note_to_a_stranger(&fixture, stranger, Some(true)).await;
     let notes = notes_of(&fixture, stranger).await;
     assert_eq!(notes.len(), 1, "{}", fixture.saved(fixture.chat));
@@ -1223,7 +1236,7 @@ async fn a_note_to_a_stranger_is_saved_only_when_a_person_allows_it() {
 #[tokio::test]
 async fn a_note_to_a_stranger_that_a_person_denies_is_not_saved() {
     let fixture = Fixture::new().await;
-    let stranger = SessionId::new_v4();
+    let stranger = an_unrelated_session(&fixture).await;
     a_note_to_a_stranger(&fixture, stranger, Some(false)).await;
     assert!(notes_of(&fixture, stranger).await.is_empty());
     assert!(fixture.saved(fixture.chat).contains("permission denied"));
@@ -1232,11 +1245,26 @@ async fn a_note_to_a_stranger_that_a_person_denies_is_not_saved() {
 #[tokio::test]
 async fn a_note_to_a_stranger_is_refused_at_once_where_nobody_can_answer() {
     let fixture = Fixture::new().await;
-    let stranger = SessionId::new_v4();
+    let stranger = an_unrelated_session(&fixture).await;
     a_note_to_a_stranger(&fixture, stranger, None).await;
     assert!(notes_of(&fixture, stranger).await.is_empty());
     let saved = fixture.saved(fixture.chat);
     assert!(saved.contains("nobody can answer"), "{saved}");
+    assert!(fixture.state.permissions.read().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_note_to_no_session_is_refused_and_asks_nobody() {
+    let fixture = Fixture::new().await;
+    let nobody = SessionId::new_v4();
+    // A person could answer, but no card is shown: the call is refused first.
+    let note = json!({ "session_id": nobody, "note": "hello there" });
+    fixture.sends(vec![(SEND, note)], |_| Answer::Says("done"));
+    fixture.start(json!({ "decision_token": "secret" })).await;
+    fixture.is_free(fixture.chat).await;
+    assert!(notes_of(&fixture, nobody).await.is_empty());
+    let saved = fixture.saved(fixture.chat);
+    assert!(saved.contains("no session has the id"), "{saved}");
     assert!(fixture.state.permissions.read().await.is_empty());
 }
 
