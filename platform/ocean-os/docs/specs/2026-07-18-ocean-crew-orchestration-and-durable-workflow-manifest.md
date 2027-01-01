@@ -64,7 +64,7 @@ Owns, unchanged in authority: sessions, turns, tools, permissions, cwd/workspace
 
 ~~The Crew package registers `longhouse__delegate_undertow` and `longhouse__delegate_offshore` through the generic extension tool lane. Longhouse owns the product vocabulary, advisory preparation, relevant skill/SOP retrieval, and delegation request shape; Crew owns every execution decision behind the facade.~~ The existing `ocean-longhouse` core crate gains no spawning, scheduling, lifecycle, or remote-compute code.
 
-**Amended 2026-12-23:** There is no facade. An agent gives one piece of work to another agent with the host's session tools, which are [planned](../SESSION_MESSAGES.md#tools-for-agents), and proposes a graph with Crew's own tool, `crew.propose` (§7.5).
+**Amended 2026-12-23:** There is no facade. An agent gives one piece of work to another agent with the host's session tools, which are [built](../SESSION_MESSAGES.md#tools-for-agents), and proposes a graph with Crew's own tool, `crew.propose` (§7.5).
 
 ### 5.3 Ocean Crew (extension)
 
@@ -191,7 +191,7 @@ Attention states are derived, never invented: Crew computes `active-long-running
 
 Member control uses only existing seams: **interrupt** is generic host cancellation leaving the node `paused`; **resume** is an ordinary package-attributed continuation turn on the member's durable session, idempotent by command id; ~~**steering** guidance is queued and delivered only at the next attempt boundary. Mid-turn message injection into a running member turn is excluded (§10).~~ Every control action carries the same dedup/audit discipline as §6 commands.
 
-**Amended 2026-12-23:** **Interrupt** cancels the member's message, **resume** is another task for the member's session, and **steering** is a note, which the running member reads between two tool calls. A note names its sender, approves nothing, and changes no capability. Notes are [planned](../SESSION_MESSAGES.md#words).
+**Amended 2026-12-23:** **Interrupt** cancels the member's message, **resume** is another task for the member's session, and **steering** is a note, which the running member reads between two tool calls. A note names its sender, approves nothing, and changes no capability. Notes are [built](../SESSION_MESSAGES.md#words).
 
 ## 8. Staged implementation plan
 
