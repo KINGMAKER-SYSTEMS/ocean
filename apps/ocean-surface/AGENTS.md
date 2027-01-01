@@ -378,6 +378,11 @@ The web proxy reads the daemon-minted private observer token immediately
 before each upstream request and injects it server-side. Never expose that
 token to browser code, bundle it, or cache it in client storage.
 
+In Gap or Stale the integrity strip leads with the `DEGRADED_BANNER` copy and
+a "Request fresh snapshot" button, and both replay controls disable through the
+pure `observatory/floor_body.rs::replay_disabled` (also disabled on an empty
+floor); test it with `cargo test -p ocean-surface-ui observatory::floor_body`.
+
 The semantic list orders, nests, groups and caps rows in the pure
 `observatory/semantic_list.rs::build_semantic_layout` (roots newest first,
 children nested, all-terminal trees under "Completed", 500-row cap with an
