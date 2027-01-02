@@ -7,6 +7,7 @@ pub const UNABLE_TO_CONNECT: &str = "Unable to connect to Ocean Observatory.";
 const NO_DETAILS: &str = "The daemon did not answer.";
 const STATUS_PREFIX: &str = "daemon answered ";
 pub const DEGRADED_BANNER: &str = "Observatory data may be incomplete.";
+pub const CHECK_DAEMON_STATUS: &str = "Check daemon status";
 pub const REQUEST_FRESH_SNAPSHOT: &str = "Request fresh snapshot";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +154,18 @@ mod tests {
             daemon_health_url("http://localhost:8087"),
             "http://localhost:8087/health"
         );
+    }
+
+    #[test]
+    fn check_daemon_status_links_to_the_health_url() {
+        assert_eq!(CHECK_DAEMON_STATUS, "Check daemon status");
+        for (url, href) in [
+            ("http://localhost:8087", "http://localhost:8087/health"),
+            ("http://localhost:8087/", "http://localhost:8087/health"),
+            ("", "/health"),
+        ] {
+            assert_eq!(daemon_health_url(url), href);
+        }
     }
 
     #[test]

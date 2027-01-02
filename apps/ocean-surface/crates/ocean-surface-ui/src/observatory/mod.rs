@@ -17,7 +17,7 @@ use adapter::ObservatoryClient;
 use domain::IntegrityState;
 use floor_body::{
     connection_details, daemon_health_url, empty_floor, floor_body, replay_disabled, FloorBody,
-    DEGRADED_BANNER, REQUEST_FRESH_SNAPSHOT, UNABLE_TO_CONNECT,
+    CHECK_DAEMON_STATUS, DEGRADED_BANNER, REQUEST_FRESH_SNAPSHOT, UNABLE_TO_CONNECT,
 };
 use inspector::ExecutionInspector;
 use scene::FloorScene;
@@ -125,6 +125,7 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                         <strong>{UNABLE_TO_CONNECT}</strong>
                         <p>{move || connection_details(client.state.get().last_error.as_deref())}</p>
                         <button type="button" on:click=move |_| refresh_or_resume()>"Retry"</button>
+                        <a href=move || daemon_health_url(&base_url.get())>{CHECK_DAEMON_STATUS}</a>
                     </div>
                 }
             >
