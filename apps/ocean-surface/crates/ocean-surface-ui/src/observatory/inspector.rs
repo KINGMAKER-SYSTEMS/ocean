@@ -5,6 +5,7 @@ use super::domain::{short_id, ExecutionState, ObservatoryState, TruthProvenance}
 mod aggregate;
 mod empty;
 mod identity;
+mod layout;
 mod model;
 
 #[component]
@@ -13,8 +14,13 @@ pub fn ExecutionInspector(
     selected: RwSignal<Option<String>>,
     open_transcript: Callback<String>,
 ) -> impl IntoView {
+    let compact = layout::compact_layout();
     view! {
-        <Show when=move || selected.get().is_some()>
+        <Show when=move || layout::inspector_visible(
+            selected.get().is_some(),
+            !state.with(|state| state.nodes.is_empty()),
+            compact,
+        )>
             <aside
                 class="ocean-floor__inspector"
                 aria-label="Selected execution inspector"
@@ -27,7 +33,8 @@ pub fn ExecutionInspector(
             >
                 {move || {
                     let Some(execution_id) = selected.get() else {
-                        return ().into_any();
+                        // Reducer contract §6.2: nothing selected.
+                        return empty::no_selection_inspector().into_any();
                     };
                     let current = state.get();
                     let Some(node) = current.nodes.get(&execution_id).cloned() else {
