@@ -22,7 +22,7 @@ use floor_body::{
 use inspector::ExecutionInspector;
 use scene::FloorScene;
 use semantic_list::SemanticExecutionList;
-use shelf::{attention_shelf, dismiss_attention, AttentionShelf};
+use shelf::{attention_shelf, dismiss_attention, AttentionShelf, ShelfAnnouncements};
 
 #[component]
 pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
@@ -142,6 +142,7 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
             >
             <section class="ocean-floor__attention" aria-label="Needs attention">
                 <strong>"Needs attention"</strong>
+                <ShelfAnnouncements state=client.state shelf=shelf />
                 <div class="ocean-floor__attention-items">
                     <Show
                         when=move || shelf.with(shelf_body) == ShelfBody::EmptyRow

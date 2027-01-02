@@ -12,6 +12,9 @@ use wasm_bindgen::{closure::Closure, JsCast};
 
 use crate::observatory::domain::{AttentionItem, AttentionPriority};
 
+mod announcements;
+pub(super) use announcements::ShelfAnnouncements;
+
 /// How many attention items the shelf shows before it aggregates (contract §4.4).
 const SHELF_CAPACITY: usize = 10;
 const COMPACT_SHELF_CAPACITY: usize = 3;
