@@ -408,6 +408,12 @@ The shelf announces first appearances in one persistent `role="alert"` region.
 behind `+N more`, and batches new rows at least one second apart. Verify with
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui observatory::shelf`.
 
+The Ocean Floor header's telemetry wrapper is not a live region. A separate
+persistent polite region (`observatory/connection_announcement.rs`) hears only
+`client.connection`: repeated labels are silent and writes are at least 1000 ms
+apart, with the latest state flushed by a cancellable timer. Verify with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui observatory::connection_announcement`.
+
 Run `cargo test -p ocean-surface-ui observatory::scene::tests` to check
 station labels, phase classes, status colors, proxy positioning, and cubicle
 outlines without a browser or canvas.
