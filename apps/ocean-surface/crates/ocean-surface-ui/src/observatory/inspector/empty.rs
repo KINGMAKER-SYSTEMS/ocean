@@ -1,5 +1,6 @@
-//! Empty inspector state (reducer contract §6.2): the selected execution is no
-//! longer in `state.nodes` (evicted by the tracked cap or dropped by a snapshot).
+//! Empty inspector state (reducer contract §6.2): nothing is selected, or the
+//! selected execution is no longer in `state.nodes` (evicted by the tracked cap
+//! or dropped by a snapshot).
 
 use leptos::prelude::*;
 
@@ -8,6 +9,11 @@ pub(super) const EMPTY_INSPECTOR_TEXT: &str =
 
 fn close(selected: RwSignal<Option<String>>) {
     selected.set(None);
+}
+
+/// The §6.2 text alone: nothing is selected, so there is nothing to close.
+pub(super) fn no_selection_inspector() -> impl IntoView {
+    view! { <p role="status">{EMPTY_INSPECTOR_TEXT}</p> }
 }
 
 /// The §6.2 text with a close button that clears the selection.
