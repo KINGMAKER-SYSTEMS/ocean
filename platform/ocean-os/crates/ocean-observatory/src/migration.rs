@@ -17,12 +17,15 @@
 //!   rename, `PRAGMA foreign_key_check`, commit, `foreign_keys` back on. New
 //!   columns are backfilled from `envelope_json`. Documented deviations from
 //!   §4.1 are listed on [`SCHEMA_V2`] and in the Task 9 review doc.
+//! - **v3** — F8: `execution_nodes.truth` and `execution_edges.truth`,
+//!   the provenance of the event that created each row. Additive; rows
+//!   written before this step default to `host_observed`.
 
 use crate::store::{Result, StoreError};
 use rusqlite::{Connection, TransactionBehavior};
 
 /// The schema version this build writes and reads.
-pub const STORE_SCHEMA_VERSION: u32 = 2;
+pub const STORE_SCHEMA_VERSION: u32 = 3;
 
 /// The pre-F2 tables (Task 3), exactly as they shipped.
 const SCHEMA_V1: &str = "
@@ -224,6 +227,7 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
                 db.execute_batch("PRAGMA foreign_keys=ON")?;
                 result?;
             }
+            2 => step(db, 2, to_v3)?,
             _ => unreachable!("every version below the current one has a step"),
         }
     }
@@ -269,5 +273,15 @@ fn to_v2(db: &Connection) -> Result<()> {
     if violations > 0 {
         return Err(StoreError::ForeignKeyViolation { count: violations });
     }
+    Ok(())
+}
+
+fn to_v3(db: &Connection) -> Result<()> {
+    // F8: the projection keeps the truth of the event that created each row.
+    // Additive, so no rebuild; rows written before this step take the default.
+    db.execute_batch(
+        "ALTER TABLE execution_nodes ADD COLUMN truth TEXT NOT NULL DEFAULT 'host_observed';
+         ALTER TABLE execution_edges ADD COLUMN truth TEXT NOT NULL DEFAULT 'host_observed';",
+    )?;
     Ok(())
 }
