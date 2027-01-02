@@ -405,6 +405,8 @@ pub struct ObservatoryState {
     pub seen_event_ids: BTreeSet<String>,
     pub integrity: IntegrityState,
     pub last_error: Option<String>,
+    /// From/to cursors of the last explicit `StreamGap`, kept for auditing.
+    pub gap_range: Option<(Cursor, Cursor)>,
 }
 
 impl ObservatoryState {

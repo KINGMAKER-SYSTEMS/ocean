@@ -274,6 +274,16 @@ class OceanTest(Fixture):
         self.assertEqual(day['groups']['owner']['rounds'], 1)
         self.assertEqual(day['versions'], ['0.1.0+0123456789ab'])
 
+    def test_the_database_of_the_version_with_truth_is_counted_and_a_later_one_stops_the_count(self):
+        ran = (at(MONDAY, 1), 'daemon_started', 'boot', '', {'version': '0.1.0+0123456789ab'})
+        self.events(ran, version=3)
+        self.assertEqual(self.day(TUESDAY)['turns_from'], 'observatory.db')
+        self.ocean.joinpath('observatory.db').unlink()
+        self.events(ran, version=4)
+        with self.assertRaises(SystemExit) as stopped:
+            self.run_script()
+        self.assertEqual(stopped.exception.code, 'stopped: observatory.db is from an Ocean that this script does not know')
+
     def test_a_turn_that_goes_on_after_midnight_counts_once(self):
         chat = self.chat('tui', said(f'[TUI] {WORDS}', at(MONDAY, 23)))
         admitted = {'phase': 'running', 'labels': ['turn']}
