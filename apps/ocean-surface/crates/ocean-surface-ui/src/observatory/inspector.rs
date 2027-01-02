@@ -3,6 +3,7 @@ use leptos::prelude::*;
 use super::domain::{short_id, ExecutionState, ObservatoryState, TruthProvenance};
 
 mod aggregate;
+mod empty;
 mod identity;
 mod model;
 
@@ -30,7 +31,8 @@ pub fn ExecutionInspector(
                     };
                     let current = state.get();
                     let Some(node) = current.nodes.get(&execution_id).cloned() else {
-                        return ().into_any();
+                        // Reducer contract §6.2: evicted while selected.
+                        return empty::empty_inspector(selected).into_any();
                     };
                     // Reducer contract §6.3: an execution the list collapsed
                     // into its aggregate row gets the notice, not details.
