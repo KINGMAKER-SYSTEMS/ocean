@@ -184,7 +184,7 @@ class Ocean:
                 rows = database(folder / name, newest)
                 return rows and open_files.enter_context(contextlib.closing(rows))
 
-            usage, events, rooms = opened('usage.db', 1), opened('observatory.db', 2), opened('rooms.db', None)
+            usage, events, rooms = opened('usage.db', 1), opened('observatory.db', 3), opened('rooms.db', None)
             if events and events.execute('PRAGMA user_version').fetchone()[0] < 2:
                 events = None  # Its rows have no times yet.
             requests_from = usage and usage.execute('SELECT min(at_ms) FROM requests').fetchone()[0]

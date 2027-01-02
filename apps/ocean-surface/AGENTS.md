@@ -382,6 +382,10 @@ In Gap or Stale the integrity strip leads with the `DEGRADED_BANNER` copy and
 a "Request fresh snapshot" button, and both replay controls disable through the
 pure `observatory/floor_body.rs::replay_disabled` (also disabled on an empty
 floor); test it with `cargo test -p ocean-surface-ui observatory::floor_body`.
+A live daemon with no executions offers the footer's plain "Check daemon
+health" link to the daemon's `/health` endpoint, gated by the same module's
+`empty_floor` (hidden while the first snapshot loads) with the href built by
+`daemon_health_url`.
 
 The semantic list orders, nests, groups and caps rows in the pure
 `observatory/semantic_list.rs::build_semantic_layout` (roots newest first,

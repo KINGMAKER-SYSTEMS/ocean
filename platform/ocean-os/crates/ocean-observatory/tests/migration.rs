@@ -271,6 +271,17 @@ fn check_migrated(path: &Path, events: &[EventEnvelope], with_first_cursor: bool
     );
     let db = Connection::open(path).unwrap();
     assert_eq!(user_version(&db), STORE_SCHEMA_VERSION);
+    // v3 (F8): every row predating the truth column defaults to host_observed.
+    for table in ["execution_nodes", "execution_edges"] {
+        let mislabelled: i64 = db
+            .query_row(
+                &format!("SELECT COUNT(*) FROM {table} WHERE truth <> 'host_observed'"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mislabelled, 0, "{table}");
+    }
     for e in events {
         let (json, sv, created, kind, producer, vis): (String, u32, String, String, String, String) = db
             .query_row(

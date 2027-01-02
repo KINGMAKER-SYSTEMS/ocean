@@ -156,21 +156,103 @@ pub fn replay_base(previous: &ObservatoryState) -> ObservatoryState {
     }
 }
 
+/// The envelope `schema_version` this Surface understands (the daemon's
+/// `ocean_observatory::SCHEMA_VERSION`). A different major is never ignored.
+const SUPPORTED_SCHEMA_VERSION: u64 = 1;
+
+/// Turn an event of a kind this build does not know into an envelope the
+/// reducer treats as a no-op that only advances the cursor and marks the event
+/// id seen (`ExecutionHeartbeat` with no execution touches no node).
+///
+/// The manifest makes `EventKind` an additive enum whose unknown kinds must be
+/// ignorable, so a valid envelope of a future kind must not read as a cursor
+/// gap. `None` keeps the visible behaviour: the frame is not an object, has no
+/// parseable cursor or event id, carries another schema version, has no
+/// authority ids (`meta` supplies them for replay events), or its kind is one
+/// this build knows (a known kind with a bad payload is a real defect).
+pub fn ignorable_envelope(
+    raw: &serde_json::Value,
+    meta: Option<&ReplayMeta>,
+) -> Option<EventEnvelope> {
+    let object = raw.as_object()?;
+    if object.get("schema_version")?.as_u64()? != SUPPORTED_SCHEMA_VERSION {
+        return None;
+    }
+    let kind = object.get("kind")?;
+    if !kind.is_string() || serde_json::from_value::<EventKind>(kind.clone()).is_ok() {
+        return None;
+    }
+    let cursor = match object.get("cursor")? {
+        serde_json::Value::Number(number) => number.as_u64()?,
+        serde_json::Value::String(text)
+            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            text.parse().ok()?
+        }
+        _ => return None,
+    };
+    let text = |key: &str| {
+        object
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let (observatory_id, daemon_instance_id) = match meta {
+        Some(meta) => (meta.observatory_id.clone(), meta.daemon_instance_id.clone()),
+        None => (text("observatory_id")?, text("daemon_instance_id")?),
+    };
+    Some(EventEnvelope {
+        schema_version: SUPPORTED_SCHEMA_VERSION as u32,
+        cursor: cursor.to_string(),
+        event_id: text("event_id")?,
+        observatory_id,
+        daemon_instance_id,
+        occurred_at: text("occurred_at").unwrap_or_default(),
+        recorded_at: text("recorded_at").unwrap_or_default(),
+        kind: EventKind::ExecutionHeartbeat,
+        truth: TruthProvenance::default(),
+        producer: Producer::default(),
+        topology: Topology::default(),
+        correlation: Correlation::default(),
+        payload: EventPayload::ExecutionHeartbeat {},
+    })
+}
+
+/// Decode one live stream frame. An event of an unknown kind decodes to its
+/// ignorable stand-in; anything else that does not parse is an error.
+pub fn parse_live_frame(data: &str) -> Result<EventEnvelope, serde_json::Error> {
+    serde_json::from_str::<EventEnvelope>(data).or_else(|error| {
+        serde_json::from_str::<serde_json::Value>(data)
+            .ok()
+            .and_then(|raw| ignorable_envelope(&raw, None))
+            .ok_or(error)
+    })
+}
+
 /// Fold one replay page into `state` with the live reducer. Events past
-/// `target` are ignored. An event this client cannot parse is skipped, which
-/// leaves a cursor gap the reducer reports as incomplete instead of hiding it.
+/// `target` are ignored. An event of an unknown kind in an otherwise valid
+/// envelope only advances the cursor. Any other event this client cannot parse
+/// is skipped, which leaves a cursor gap the reducer reports as incomplete
+/// instead of hiding it.
 pub fn fold_replay_page(
     mut state: ObservatoryState,
     page: &ReplayPage,
     target: Cursor,
 ) -> ObservatoryState {
     for raw in &page.events {
-        match serde_json::from_value::<ReplayEvent>(raw.clone()) {
-            Ok(event) if event.cursor <= target => {
-                state = apply(state, event.into_envelope(&page.meta));
-            }
-            Ok(_) => {}
-            Err(error) => log::warn!("unparseable Observatory replay event: {error}"),
+        let envelope = match serde_json::from_value::<ReplayEvent>(raw.clone()) {
+            Ok(event) => event.into_envelope(&page.meta),
+            Err(error) => match ignorable_envelope(raw, Some(&page.meta)) {
+                Some(envelope) => envelope,
+                None => {
+                    log::warn!("unparseable Observatory replay event: {error}");
+                    continue;
+                }
+            },
+        };
+        if parse_cursor(&envelope.cursor) <= target {
+            state = apply(state, envelope);
         }
     }
     state
@@ -525,6 +607,113 @@ mod tests {
         let state = finish_replay(state, 3);
         assert_eq!(state.integrity, IntegrityState::Gap);
         assert!(state.last_error.unwrap().contains("incomplete"));
+    }
+
+    fn admitted(cursor: u64, execution: &str) -> serde_json::Value {
+        event(
+            cursor,
+            "execution_admitted",
+            execution,
+            json!({"phase": "running", "labels": []}),
+        )
+    }
+
+    fn future_event(cursor: u64, schema_version: u64) -> serde_json::Value {
+        let mut raw = json!({
+            "cursor": cursor.to_string(),
+            "event_id": format!("event-{cursor}"),
+            "schema_version": schema_version,
+            "kind": "SomeFutureKind",
+            "payload": { "kind": "SomeFutureKind", "data": {"x": 1} },
+        });
+        raw["observatory_id"] = json!("obs");
+        raw["daemon_instance_id"] = json!("boot");
+        raw
+    }
+
+    #[test]
+    fn replay_ignores_an_unknown_kind_without_a_gap() {
+        let base = replay_base(&ObservatoryState {
+            earliest_cursor: 1,
+            ..ObservatoryState::default()
+        });
+        let folded = fold_replay_page(
+            base,
+            &page(
+                vec![admitted(1, "a"), future_event(2, 1), admitted(3, "b")],
+                None,
+                false,
+            ),
+            3,
+        );
+        assert_eq!(folded.cursor, 3);
+        assert_eq!(folded.integrity, IntegrityState::Live);
+        assert!(folded.seen_event_ids.contains("event-2"));
+        assert_eq!(folded.nodes.len(), 2);
+        let finished = finish_replay(folded, 3);
+        assert_eq!(finished.integrity, IntegrityState::Historical);
+    }
+
+    #[test]
+    fn replay_unknown_kind_past_the_target_is_not_folded() {
+        let folded = fold_replay_page(
+            replay_base(&ObservatoryState {
+                earliest_cursor: 1,
+                ..ObservatoryState::default()
+            }),
+            &page(vec![admitted(1, "a"), future_event(2, 1)], None, false),
+            1,
+        );
+        assert_eq!(folded.cursor, 1);
+    }
+
+    #[test]
+    fn replay_unsupported_schema_version_still_reads_as_incomplete() {
+        let folded = fold_replay_page(
+            replay_base(&ObservatoryState {
+                earliest_cursor: 1,
+                ..ObservatoryState::default()
+            }),
+            &page(
+                vec![admitted(1, "a"), future_event(2, 2), admitted(3, "b")],
+                None,
+                false,
+            ),
+            3,
+        );
+        assert_eq!(folded.integrity, IntegrityState::Gap);
+    }
+
+    #[test]
+    fn live_frames_ignore_unknown_kinds_but_not_malformed_ones() {
+        let known = |cursor: u64| {
+            let mut raw = admitted(cursor, "a");
+            raw["observatory_id"] = json!("obs");
+            raw["daemon_instance_id"] = json!("boot");
+            parse_live_frame(&raw.to_string()).expect("known frame parses")
+        };
+        let mut state = apply(ObservatoryState::default(), known(1));
+        let unknown = parse_live_frame(&future_event(2, 1).to_string()).expect("ignorable");
+        state = apply(state, unknown);
+        state = apply(state, known(3));
+        assert_eq!(state.cursor, 3);
+        assert_eq!(state.integrity, IntegrityState::Live);
+
+        assert!(parse_live_frame(&future_event(4, 2).to_string()).is_err());
+        let mut no_cursor = future_event(4, 1);
+        no_cursor.as_object_mut().unwrap().remove("cursor");
+        assert!(parse_live_frame(&no_cursor.to_string()).is_err());
+        let mut no_authority = future_event(4, 1);
+        no_authority
+            .as_object_mut()
+            .unwrap()
+            .remove("daemon_instance_id");
+        assert!(parse_live_frame(&no_authority.to_string()).is_err());
+
+        let unsupported = parse_live_frame(&future_event(4, 2).to_string());
+        assert!(unsupported.is_err());
+        state = apply(state, known(5));
+        assert_eq!(state.integrity, IntegrityState::Gap);
     }
 
     #[test]
