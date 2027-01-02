@@ -563,6 +563,25 @@ fn snapshot_is_point_in_time_and_tail_from_its_watermark_is_disjoint() {
     );
 }
 
+/// F8: the projection keeps the truth of the event that created each row, so
+/// a node or edge recorded from an attested event is not mislabelled in the
+/// snapshot.
+#[test]
+fn snapshot_reports_the_truth_of_the_creating_event() {
+    let d = tempdir().unwrap();
+    let s = ObservatoryStore::open(&d.path().join("obs.db"), RetentionPolicy::default()).unwrap();
+    let mut attested = event_for("attested-1", "child", 0, false);
+    attested.truth = TruthProvenance::ExtensionAttested;
+    attested.topology.parent_execution_id = Some("parent".into());
+    attested.topology.edge_id = Some("edge:parent:child".into());
+    s.append_event(attested).unwrap();
+    let snap = s.snapshot_at(None).unwrap();
+    assert_eq!(snap.nodes.len(), 1);
+    assert_eq!(snap.nodes[0].truth, TruthProvenance::ExtensionAttested);
+    assert_eq!(snap.edges.len(), 1);
+    assert_eq!(snap.edges[0].truth, TruthProvenance::ExtensionAttested);
+}
+
 /// G3: once a prune brings the live size under the bound, the next pass
 /// prunes nothing — freed pages sit on SQLite's freelist and must not keep
 /// the database reading as over the bound.

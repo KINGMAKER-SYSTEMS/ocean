@@ -16,8 +16,8 @@ use crate::daemon::Daemon;
 use adapter::ObservatoryClient;
 use domain::IntegrityState;
 use floor_body::{
-    connection_details, floor_body, replay_disabled, FloorBody, DEGRADED_BANNER,
-    REQUEST_FRESH_SNAPSHOT, UNABLE_TO_CONNECT,
+    connection_details, daemon_health_url, empty_floor, floor_body, replay_disabled, FloorBody,
+    DEGRADED_BANNER, REQUEST_FRESH_SNAPSHOT, UNABLE_TO_CONNECT,
 };
 use inspector::ExecutionInspector;
 use scene::FloorScene;
@@ -256,6 +256,9 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                 />
                 <output>{move || client.state.get().cursor}</output>
                 <button type="button" on:click=move |_| refresh_or_resume()>"Refresh"</button>
+                <Show when=move || empty_floor(!client.state.get().nodes.is_empty(), client.loading.get())>
+                    <a href=daemon_health_url(&base_url.get())>"Check daemon health"</a>
+                </Show>
             </footer>
             </Show>
 
