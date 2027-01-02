@@ -401,6 +401,11 @@ The attention shelf shows three active items in compact mode (`(max-width: 760px
 
 Each shelf item has a Dismiss control. It sets `dismissed` on that item in client state through the pure `observatory/shelf.rs::dismiss_attention` (the execution is unchanged), and the reducer's next event for the same condition replaces it with a fresh item that shows again; test it with `cargo test -p ocean-surface-ui observatory::shelf`.
 
+The shelf announces first appearances in one persistent `role="alert"` region.
+`observatory/shelf/announcements.rs` remembers active rows even when they fall
+behind `+N more`, and batches new rows at least one second apart. Verify with
+`cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui observatory::shelf`.
+
 Run `cargo test -p ocean-surface-ui observatory::scene::tests` to check
 station labels, phase classes, status colors, proxy positioning, and cubicle
 outlines without a browser or canvas.

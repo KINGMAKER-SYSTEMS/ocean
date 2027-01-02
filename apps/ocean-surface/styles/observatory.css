@@ -185,6 +185,16 @@
   overflow-x: auto;
 }
 
+/* Visually hidden, but available to assistive technology. */
+.ocean-floor__attention-alert {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .ocean-floor__attention-item {
   display: inline-flex;
   align-items: center;
