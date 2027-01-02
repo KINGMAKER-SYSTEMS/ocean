@@ -40,6 +40,9 @@ and [`run-tauri.sh`](../run-tauri.sh).
 - [`native-events.test.mjs`](native-events.test.mjs) —
   `node --test scripts/native-events.test.mjs` tests native event registration,
   readiness and replay ordering, and cleanup using mocked Tauri APIs.
+- [`observatory-connection.test.mjs`](observatory-connection.test.mjs) —
+  `node --test scripts/observatory-connection.test.mjs` guards the Ocean Floor
+  connection dot's reactive class binding.
 - [`observatory-forced-colors.test.mjs`](observatory-forced-colors.test.mjs) —
   `node --test scripts/observatory-forced-colors.test.mjs` checks the Ocean Floor
   forced-colors block in `styles/observatory.css`: attention priorities as text,

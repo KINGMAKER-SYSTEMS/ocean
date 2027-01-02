@@ -97,7 +97,7 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                     </div>
                 </div>
                 <div class="ocean-floor__telemetry">
-                    <span class=format!("ocean-floor__connection is-{}", client.connection.get().label())>
+                    <span class=move || format!("ocean-floor__connection is-{}", client.connection.get().label())>
                         <span class="ocean-floor__connection-dot"></span>
                         {move || client.connection.get().label()}
                     </span>

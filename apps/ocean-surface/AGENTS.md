@@ -414,6 +414,9 @@ persistent polite region (`observatory/connection_announcement.rs`) hears only
 apart, with the latest state flushed by a cancellable timer. Verify with
 `cargo test --locked -p ocean-surface-ui --bin ocean-surface-ui observatory::connection_announcement`.
 
+The connection dot replaces its state class in place as the adapter signal
+changes, using the existing neutral color in replay and when unavailable.
+
 Run `cargo test -p ocean-surface-ui observatory::scene::tests` to check
 station labels, phase classes, status colors, proxy positioning, and cubicle
 outlines without a browser or canvas.
