@@ -15443,8 +15443,7 @@ env = { FIXTURE = "1" }
 
     #[test]
     fn every_store_audit_writer_has_a_render_rule() {
-        // Every production source that writes a room audit row. A new
-        // ocean-store module is caught by the file-count check below.
+        // Every production source that writes a room audit row; the file count below catches a new one.
         let sources = [
             include_str!("../../ocean-store/src/agent_definitions.rs"),
             include_str!("../../ocean-store/src/database_version.rs"),
@@ -15460,6 +15459,7 @@ env = { FIXTURE = "1" }
             include_str!("../../ocean-store/src/room_local_only.rs"),
             include_str!("../../ocean-store/src/room_mail_drafts.rs"),
             include_str!("../../ocean-store/src/room_message_ids.rs"),
+            include_str!("../../ocean-store/src/room_metrics.rs"),
             include_str!("../../ocean-store/src/room_profile.rs"),
             include_str!("../../ocean-store/src/room_resources.rs"),
             include_str!("../../ocean-store/src/room_retirement.rs"),

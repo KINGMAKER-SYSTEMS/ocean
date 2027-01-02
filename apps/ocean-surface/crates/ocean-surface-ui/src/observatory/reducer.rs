@@ -81,7 +81,7 @@ pub fn from_snapshot_preserving_slots(
         .collect();
     let mut attention = snapshot.attention;
     sort_attention(&mut attention);
-    ObservatoryState {
+    let mut state = ObservatoryState {
         observatory_id: snapshot.observatory_id,
         daemon_instance_id: snapshot.daemon_instance_id,
         cursor: watermark,
@@ -95,7 +95,11 @@ pub fn from_snapshot_preserving_slots(
         integrity: IntegrityState::Live,
         last_error: None,
         gap_range: None,
-    }
+    };
+    // The snapshot carries no cap of its own; apply the tracked-execution cap
+    // exactly as the event path does. The slot registry is left as built above.
+    enforce_tracked_cap(&mut state);
+    state
 }
 
 pub fn apply(mut state: ObservatoryState, event: EventEnvelope) -> ObservatoryState {
@@ -506,6 +510,31 @@ fn priority_rank(priority: AttentionPriority) -> u8 {
 }
 
 fn enforce_caps(state: &mut ObservatoryState) {
+    enforce_tracked_cap(state);
+
+    // The slot registry outlives evicted nodes on purpose (a re-observed
+    // execution returns to its module, and later slots never shift), but it
+    // must not grow without bound. Drop only entries whose execution is no
+    // longer tracked, lowest slot first; next_floor_slot never decreases, so
+    // pruned slots are honest permanent gaps rather than reusable positions.
+    if state.floor_slots.len() > MAX_FLOOR_SLOT_ENTRIES {
+        let mut absent: Vec<_> = state
+            .floor_slots
+            .iter()
+            .filter(|(execution_id, _)| !state.nodes.contains_key(*execution_id))
+            .map(|(execution_id, slot)| (*slot, execution_id.clone()))
+            .collect();
+        absent.sort();
+        let remove = state.floor_slots.len() - MAX_FLOOR_SLOT_ENTRIES;
+        for (_, execution_id) in absent.into_iter().take(remove) {
+            state.floor_slots.remove(&execution_id);
+        }
+    }
+}
+
+/// Evicts terminal executions before live ones, oldest `last_cursor` first,
+/// ties by `execution_id`, with their edges and attention items.
+fn enforce_tracked_cap(state: &mut ObservatoryState) {
     if state.nodes.len() > MAX_TRACKED_EXECUTIONS {
         let mut candidates: Vec<_> = state
             .nodes
@@ -528,25 +557,6 @@ fn enforce_caps(state: &mut ObservatoryState) {
             state
                 .attention
                 .retain(|item| item.execution_id != execution_id);
-        }
-    }
-
-    // The slot registry outlives evicted nodes on purpose (a re-observed
-    // execution returns to its module, and later slots never shift), but it
-    // must not grow without bound. Drop only entries whose execution is no
-    // longer tracked, lowest slot first; next_floor_slot never decreases, so
-    // pruned slots are honest permanent gaps rather than reusable positions.
-    if state.floor_slots.len() > MAX_FLOOR_SLOT_ENTRIES {
-        let mut absent: Vec<_> = state
-            .floor_slots
-            .iter()
-            .filter(|(execution_id, _)| !state.nodes.contains_key(*execution_id))
-            .map(|(execution_id, slot)| (*slot, execution_id.clone()))
-            .collect();
-        absent.sort();
-        let remove = state.floor_slots.len() - MAX_FLOOR_SLOT_ENTRIES;
-        for (_, execution_id) in absent.into_iter().take(remove) {
-            state.floor_slots.remove(&execution_id);
         }
     }
 }
@@ -984,6 +994,33 @@ mod tests {
         assert_eq!(returned.nodes["a"].floor_slot, 0);
         assert_eq!(returned.nodes["b"].floor_slot, 1);
         assert_eq!(returned.nodes["c"].floor_slot, 2);
+    }
+
+    #[test]
+    fn snapshot_load_enforces_the_tracked_execution_cap() {
+        let ids: Vec<String> = (0..=MAX_TRACKED_EXECUTIONS)
+            .map(|i| format!("e{i:04}"))
+            .collect();
+        let mut snapshot =
+            snapshot_with_nodes("obs", &ids.iter().map(String::as_str).collect::<Vec<_>>());
+        // Evict a finished one even though it sorts last by id.
+        let finished = ids.last().unwrap().clone();
+        snapshot.nodes.last_mut().unwrap().phase = ExecutionPhase::Finished;
+        snapshot.edges = vec![SnapshotEdge {
+            edge_id: "edge".into(),
+            parent_execution_id: "e0000".into(),
+            child_execution_id: finished.clone(),
+            ..Default::default()
+        }];
+
+        let state = from_snapshot_preserving_slots(snapshot, &ObservatoryState::default());
+
+        assert_eq!(state.nodes.len(), MAX_TRACKED_EXECUTIONS);
+        assert!(!state.nodes.contains_key(&finished));
+        assert!(state.edges.is_empty());
+        for (i, id) in ids.iter().take(MAX_TRACKED_EXECUTIONS).enumerate() {
+            assert_eq!(state.nodes[id].floor_slot, i);
+        }
     }
 
     #[test]

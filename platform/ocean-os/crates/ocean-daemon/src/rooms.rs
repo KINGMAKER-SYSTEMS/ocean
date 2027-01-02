@@ -41,6 +41,8 @@ struct Database {
     read_times: Times,
     write_times: Times,
     wakes: RoomWakes,
+    /// Federation reconnects scheduled since the daemon started.
+    federation_reconnects: AtomicU64,
 }
 
 impl Rooms {
@@ -51,6 +53,7 @@ impl Rooms {
             read_times: Times::default(),
             write_times: Times::default(),
             wakes: RoomWakes::default(),
+            federation_reconnects: AtomicU64::new(0),
         }))
     }
 
@@ -92,8 +95,21 @@ impl Rooms {
         &self.0.wakes
     }
 
-    /// How long calls have waited and run, for `/metrics`.
+    /// The bridge to a shared room scheduled a reconnect.
+    pub(crate) fn count_federation_reconnect(&self) {
+        self.0.federation_reconnects.fetch_add(1, Relaxed);
+    }
+
+    /// Reconnect count and database times, for `/metrics`.
     pub(crate) fn render_times(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "# HELP ocean_room_federation_reconnects_total Reconnects the bridge scheduled \
+             after a connection to a shared room ended.\n\
+             # TYPE ocean_room_federation_reconnects_total counter\n\
+             ocean_room_federation_reconnects_total {}",
+            self.0.federation_reconnects.load(Relaxed)
+        );
         for (metric, help, time) in [
             (
                 "ocean_room_database_waiting_seconds",

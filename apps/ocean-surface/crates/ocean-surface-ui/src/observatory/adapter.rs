@@ -11,8 +11,8 @@ use super::domain::{
 };
 use super::reducer::{apply, from_snapshot_preserving_slots};
 use super::replay::{
-    apply_fetch_error, classify_http_error, finish_replay, fold_replay_page, replay_base,
-    replay_path, replay_start, FetchError, ReplayPage, MAX_REPLAY_PAGES,
+    apply_fetch_error, classify_http_error, finish_replay, fold_replay_page, parse_live_frame,
+    replay_base, replay_path, replay_start, FetchError, ReplayPage, MAX_REPLAY_PAGES,
 };
 use snapshot_buffer::SnapshotBuffer;
 
@@ -174,7 +174,7 @@ impl ObservatoryClient {
                 let Some(data) = message.data().as_string() else {
                     continue;
                 };
-                match serde_json::from_str::<EventEnvelope>(&data) {
+                match parse_live_frame(&data) {
                     Ok(event) => {
                         if self
                             .buffering

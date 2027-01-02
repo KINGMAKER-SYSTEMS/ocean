@@ -149,12 +149,13 @@ impl TurnMetrics {
             .map(|row| (&row.room, row))
             .collect();
         let mut failed = String::new();
+        let mut oldest = String::new();
         out.push_str("# HELP ocean_room_outbox_pending Pending outbox rows per open room.\n");
         out.push_str("# TYPE ocean_room_outbox_pending gauge\n");
         for (room, _) in &projection.access_states {
-            let (pending, failures) = depths
-                .get(room)
-                .map_or((0, 0), |row| (row.pending, row.failed));
+            let (pending, failures, age) = depths.get(room).map_or((0, 0, 0), |row| {
+                (row.pending, row.failed, row.oldest_pending_age_seconds)
+            });
             let label = room
                 .as_str()
                 .replace('\\', "\\\\")
@@ -168,10 +169,19 @@ impl TurnMetrics {
                 failed,
                 "ocean_room_outbox_failed{{room=\"{label}\"}} {failures}"
             );
+            let _ = writeln!(
+                oldest,
+                "ocean_room_outbox_oldest_pending_seconds{{room=\"{label}\"}} {age}"
+            );
         }
         out.push_str("# HELP ocean_room_outbox_failed Failed outbox rows per open room.\n");
         out.push_str("# TYPE ocean_room_outbox_failed gauge\n");
         out.push_str(&failed);
+        out.push_str(
+            "# HELP ocean_room_outbox_oldest_pending_seconds Age of the oldest pending outbox row per open room; 0 when none.\n",
+        );
+        out.push_str("# TYPE ocean_room_outbox_oldest_pending_seconds gauge\n");
+        out.push_str(&oldest);
     }
 
     /// Record a finished turn: fold `wall_ms` into the latency histogram + sum and
@@ -532,6 +542,39 @@ mod tests {
                 Some(count)
             );
             assert!(!body.contains("gauge"));
+        }
+    }
+
+    #[test]
+    fn oldest_pending_age_renders_for_every_open_room() {
+        use ocean_core::RoomAccessState;
+        use ocean_core::RoomKey;
+        use ocean_store::{RoomMetricsProjection, RoomOutboxDepth};
+        let (stuck, empty) = (RoomKey::new("stuck"), RoomKey::new("empty"));
+        let projection = RoomMetricsProjection {
+            access_states: vec![
+                (stuck.clone(), RoomAccessState::Live),
+                (empty, RoomAccessState::Live),
+            ],
+            outbox: vec![RoomOutboxDepth {
+                room: stuck,
+                pending: 2,
+                failed: 0,
+                oldest_client_event_id: Some("ev-1".into()),
+                oldest_pending_age_seconds: 95,
+            }],
+        };
+        let mut body = String::new();
+        TurnMetrics::default().render_rooms(&mut body, Some(projection));
+        assert!(body.contains("# TYPE ocean_room_outbox_oldest_pending_seconds gauge"));
+        for expected in [
+            r#"ocean_room_outbox_oldest_pending_seconds{room="stuck"} 95"#,
+            r#"ocean_room_outbox_oldest_pending_seconds{room="empty"} 0"#,
+        ] {
+            assert!(
+                body.lines().any(|line| line == expected),
+                "missing {expected}"
+            );
         }
     }
 
