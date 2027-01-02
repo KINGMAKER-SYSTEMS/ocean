@@ -2489,6 +2489,7 @@ async fn run_room(
             inner.behind.add(key, trouble);
         }
         let retry = retries.next(trouble, report.went_on(began.elapsed()));
+        inner.rooms.count_federation_reconnect();
         let wait_ms = retry.wait.as_millis() as u64;
         if retry.news {
             tracing::warn!(room = %key, reason = ?trouble, wait_ms,
@@ -6112,6 +6113,16 @@ mod tests {
         // Nine leases reached Live; each reconnect followed a healthy epoch.
         wait_for_live(&rooms, &key, &fake, 8).await;
         assert_eq!(fake.live_epochs.load(Ordering::Acquire), 9);
+        // Each of the eight drops scheduled a reconnect, and `/metrics` says so.
+        let mut body = String::new();
+        rooms.render_times(&mut body);
+        let reconnects: u64 = body
+            .lines()
+            .find_map(|line| line.strip_prefix("ocean_room_federation_reconnects_total "))
+            .expect("reconnect counter")
+            .parse()
+            .unwrap();
+        assert!(reconnects >= 8, "{reconnects} reconnects\n{body}");
 
         tokio::time::timeout(Duration::from_secs(5), supervisor.shutdown())
             .await
