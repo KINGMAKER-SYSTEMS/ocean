@@ -1668,6 +1668,14 @@ the referring role's wins; without its own, it takes the one it names. A turn th
 other text after a colon (`llama3:8b`) stays part of the alias, and one warning in the daemon log
 names the roles that have one.
 
+The `tiny` role names the model that writes chat titles. It is resolved like any role value, so
+it may name another role and may end in a `:<level>` suffix. Ocean tries it first only when it
+is the chat's own provider, it stays local for a chat that [stays on your own
+computers](OPERATIONS.md#chats-that-stay-on-your-own-computers), it is not a native CLI or a
+fake, and it is ready now. Otherwise the title is written by the cheapest priced model of the
+chat's provider, and failing that by the chat's own model. Without `tiny` nothing changes.
+Memory extraction and the classification of thinking difficulty do not use it yet.
+
 With `session_ask` in its `tools`, a helper may ask the chat something and wait up to a
 day for the answer. The chat answers itself or asks you first. The time that the helper
 has for its task stands still meanwhile.

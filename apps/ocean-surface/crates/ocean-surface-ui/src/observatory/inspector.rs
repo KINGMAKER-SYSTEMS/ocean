@@ -3,6 +3,8 @@ use leptos::prelude::*;
 use super::domain::{short_id, ExecutionState, ObservatoryState, TruthProvenance};
 
 mod aggregate;
+mod empty;
+mod identity;
 mod model;
 
 #[component]
@@ -29,7 +31,8 @@ pub fn ExecutionInspector(
                     };
                     let current = state.get();
                     let Some(node) = current.nodes.get(&execution_id).cloned() else {
-                        return ().into_any();
+                        // Reducer contract §6.2: evicted while selected.
+                        return empty::empty_inspector(selected).into_any();
                     };
                     // Reducer contract §6.3: an execution the list collapsed
                     // into its aggregate row gets the notice, not details.
@@ -41,6 +44,8 @@ pub fn ExecutionInspector(
                             .into_any();
                     }
                     let topology = topology(&current, &node);
+                    let parent_label = identity::parent_label(&topology);
+                    let turn_label = identity::turn_label(&node.turn_id);
                     let session_id = node.session_id.clone();
                     let transcript_session = session_id.clone();
                     view! {
@@ -54,7 +59,9 @@ pub fn ExecutionInspector(
                         <dl class="ocean-floor__facts">
                             <div><dt>"Execution"</dt><dd>{short_id(&node.execution_id)}</dd></div>
                             <div><dt>"Root"</dt><dd>{short_id(&node.root_execution_id)}</dd></div>
+                            <div><dt>"Parent"</dt><dd>{parent_label}</dd></div>
                             <div><dt>"Session"</dt><dd>{if session_id.is_empty() { "not projected".into() } else { short_id(&session_id) }}</dd></div>
+                            <div><dt>"Turn"</dt><dd>{turn_label}</dd></div>
                             <div><dt>"Cursor"</dt><dd>{node.last_cursor}</dd></div>
                             <div><dt>"Model"</dt><dd>{model::model_label(&node)}</dd></div>
                             <div><dt>"Duration"</dt><dd>{duration_label(&node)}</dd></div>

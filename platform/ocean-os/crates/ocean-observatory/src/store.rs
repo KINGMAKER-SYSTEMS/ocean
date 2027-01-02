@@ -1,4 +1,4 @@
-use crate::{Cursor, EventEnvelope, RetentionPolicy};
+use crate::{Cursor, EventEnvelope, RetentionPolicy, TruthProvenance};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OpenFlags};
 use std::{path::Path, time::Duration};
@@ -75,6 +75,8 @@ pub struct ExecutionNode {
     pub request_id: String,
     pub phase: String,
     pub created_at: String,
+    /// F8: the truth of the event that created this row.
+    pub truth: TruthProvenance,
 }
 #[derive(Debug, Clone)]
 pub struct ExecutionEdge {
@@ -83,6 +85,8 @@ pub struct ExecutionEdge {
     pub child_execution_id: String,
     pub root_execution_id: String,
     pub created_at: String,
+    /// F8: the truth of the event that created this row.
+    pub truth: TruthProvenance,
 }
 #[derive(Debug, Clone)]
 pub struct EventsPage {
@@ -153,9 +157,11 @@ impl ObservatoryStore {
         let finished_at = (!matches!(phase.as_str(), "admitted" | "running"))
             .then_some(event.recorded_at.as_str());
         let t = &event.topology;
+        // F8: `truth` is written once, by the event that creates the row; a
+        // later event for the same execution does not relabel it.
         tx.execute(
-            "INSERT INTO execution_nodes(execution_id,root_execution_id,parent_execution_id,session_id,turn_id,request_id,producer_id,phase,first_cursor,last_cursor,created_at,finished_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11)
+            "INSERT INTO execution_nodes(execution_id,root_execution_id,parent_execution_id,session_id,turn_id,request_id,producer_id,phase,first_cursor,last_cursor,created_at,finished_at,truth)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9,?10,?11,?12)
              ON CONFLICT(execution_id) DO UPDATE SET
                phase=excluded.phase,
                last_cursor=excluded.last_cursor,
@@ -175,14 +181,15 @@ impl ObservatoryStore {
                 phase,
                 cursor.into_inner(),
                 event.recorded_at,
-                finished_at
+                finished_at,
+                wire_str(&event.truth)?
             ],
         )?;
         if let (Some(edge), Some(parent)) = (t.edge_id.as_ref(), t.parent_execution_id.as_ref()) {
             tx.execute(
-                "INSERT OR IGNORE INTO execution_edges(edge_id,parent_execution_id,child_execution_id,root_execution_id,created_at)
-                 VALUES(?1,?2,?3,?4,?5)",
-                params![edge, parent, t.execution_id, t.root_execution_id, event.recorded_at],
+                "INSERT OR IGNORE INTO execution_edges(edge_id,parent_execution_id,child_execution_id,root_execution_id,created_at,truth)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![edge, parent, t.execution_id, t.root_execution_id, event.recorded_at, wire_str(&event.truth)?],
             )?;
         }
         tx.execute("INSERT INTO watermarks(key,cursor,created_at) VALUES('snapshot_watermark',?1,?2) ON CONFLICT(key) DO UPDATE SET cursor=excluded.cursor",params![cursor.into_inner(), event.recorded_at])?;
@@ -407,7 +414,7 @@ impl ObservatoryStore {
         let mut s = db.prepare(
             "SELECT execution_id,root_execution_id,parent_execution_id,
                     CASE WHEN turn_id='' AND phase IN ('admitted','running') THEN 'finished' ELSE phase END,
-                    created_at,session_id,turn_id,request_id
+                    created_at,session_id,turn_id,request_id,truth
              FROM execution_nodes",
         )?;
         let nodes = s
@@ -421,11 +428,12 @@ impl ObservatoryStore {
                     session_id: r.get(5)?,
                     turn_id: r.get(6)?,
                     request_id: r.get(7)?,
+                    truth: truth_from_wire(&r.get::<_, String>(8)?)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let mut e = db.prepare(
-            "SELECT edge_id,parent_execution_id,child_execution_id,created_at,root_execution_id
+            "SELECT edge_id,parent_execution_id,child_execution_id,created_at,root_execution_id,truth
              FROM execution_edges",
         )?;
         let edges = e
@@ -436,6 +444,7 @@ impl ObservatoryStore {
                     child_execution_id: r.get(2)?,
                     created_at: r.get(3)?,
                     root_execution_id: r.get(4)?,
+                    truth: truth_from_wire(&r.get::<_, String>(5)?)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -637,6 +646,20 @@ fn wire_str<T: serde::Serialize>(value: &T) -> Result<String> {
         serde_json::Value::String(s) => Ok(s),
         other => Ok(other.to_string()),
     }
+}
+
+/// F8: the stored wire form of a row's [`TruthProvenance`]. An unknown value
+/// is refused rather than guessed at, as for the schema version (F2); the
+/// failure rides the row read that found it and surfaces as [`StoreError::Sql`].
+fn truth_from_wire(value: &str) -> std::result::Result<TruthProvenance, rusqlite::Error> {
+    serde_json::from_str(&format!("\"{value}\"")).map_err(|source| {
+        // No column index: the value was read fine; its text is unknown.
+        rusqlite::Error::FromSqlConversionFailure(
+            usize::MAX,
+            rusqlite::types::Type::Text,
+            Box::new(source),
+        )
+    })
 }
 
 fn phase(e: &EventEnvelope) -> String {

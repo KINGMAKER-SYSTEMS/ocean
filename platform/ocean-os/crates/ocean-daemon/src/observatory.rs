@@ -421,7 +421,7 @@ pub(crate) async fn snapshot(
                 request_id: node.request_id,
                 phase: phase_from_projection(&node.phase),
                 producer: daemon_producer(),
-                truth: ocean_observatory::TruthProvenance::HostObserved,
+                truth: node.truth,
                 started_at: node.created_at.clone(),
                 last_activity_at: node.created_at,
                 labels: Vec::new(),
@@ -437,7 +437,7 @@ pub(crate) async fn snapshot(
                 child_execution_id: edge.child_execution_id,
                 root_execution_id: edge.root_execution_id,
                 created_at: edge.created_at,
-                truth: ocean_observatory::TruthProvenance::HostObserved,
+                truth: edge.truth,
             })
             .collect(),
         attention: running::attention(&state).await,
@@ -1275,6 +1275,24 @@ mod tests {
         assert_eq!(body["edges"], json!([]));
         assert_eq!(body["attention"], json!([]));
         assert_eq!(body["watermark_cursor"], json!("0"));
+    }
+
+    /// F8 on the wire: a node and an edge recorded from an attested event come
+    /// back with that truth, not a hardcoded `host_observed`.
+    #[tokio::test]
+    async fn snapshot_reports_the_recorded_truth_of_each_node_and_edge() {
+        let mut attested = envelope("child", EventKind::ExecutionAdmitted);
+        attested.truth = TruthProvenance::ExtensionAttested;
+        attested.topology.parent_execution_id = Some("parent".to_owned());
+        attested.topology.edge_id = Some("edge:parent:child".to_owned());
+        let response = app(store_with(&[attested]))
+            .oneshot(authed("/v1/observatory/snapshot"))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = serde_json::from_str(&body_string(response).await).expect("json");
+        assert_eq!(body["nodes"][0]["truth"], json!("extension_attested"));
+        assert_eq!(body["edges"][0]["truth"], json!("extension_attested"));
     }
 
     #[tokio::test]
