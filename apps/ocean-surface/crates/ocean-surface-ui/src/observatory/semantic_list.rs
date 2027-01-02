@@ -210,10 +210,24 @@ fn aria_level(depth: usize) -> usize {
     depth + 1
 }
 
+/// List badge text for a phase (reducer contract §5.2). Only this list uses
+/// these words; the scene, shelf, inspector and `row_key` keep
+/// `ExecutionPhase::label`.
+fn phase_badge(phase: ExecutionPhase) -> &'static str {
+    match phase {
+        ExecutionPhase::Admitted => "ADMITTED",
+        ExecutionPhase::Running => "RUNNING",
+        ExecutionPhase::Finished => "FINISHED",
+        ExecutionPhase::Error => "ERROR",
+        ExecutionPhase::Canceled => "CANCELED",
+        ExecutionPhase::TimedOut => "TIMEOUT",
+    }
+}
+
 /// Screen-reader name of the phase badge, e.g. `Phase: Running` (§9.2).
 fn phase_aria_label(phase: ExecutionPhase) -> String {
-    let label = phase.label();
-    let mut chars = label.chars();
+    let badge = phase_badge(phase).to_lowercase();
+    let mut chars = badge.chars();
     let head: String = chars
         .next()
         .into_iter()
@@ -306,7 +320,7 @@ fn row_view(row: SemanticRow, selected: RwSignal<Option<String>>) -> impl IntoVi
                         .map(|pill| view! { <span class="ocean-floor__pill">{pill}</span> })
                         .collect_view()}
                 </span>
-                <span class="ocean-floor__phase-label" role="img" aria-label=phase_aria_label(phase)>{phase.label()}</span>
+                <span class="ocean-floor__phase-label" role="img" aria-label=phase_aria_label(phase)>{phase_badge(phase)}</span>
             </button>
         </li>
     }
@@ -388,7 +402,7 @@ pub fn SemanticExecutionList(
                             {move || layout.get().overflow.into_iter().map(|(id, phase)| view! {
                                 <li>
                                     <code>{short_id(&id)}</code>
-                                    <span>{phase.label()}</span>
+                                    <span>{phase_badge(phase)}</span>
                                 </li>
                             }).collect_view()}
                         </ul>
@@ -585,15 +599,27 @@ mod tests {
 
     #[test]
     fn phase_badge_label_names_the_phase() {
+        assert_eq!(phase_badge(ExecutionPhase::Admitted), "ADMITTED");
+        assert_eq!(phase_badge(ExecutionPhase::Running), "RUNNING");
+        assert_eq!(phase_badge(ExecutionPhase::Finished), "FINISHED");
+        assert_eq!(phase_badge(ExecutionPhase::Error), "ERROR");
+        assert_eq!(phase_badge(ExecutionPhase::Canceled), "CANCELED");
+        assert_eq!(phase_badge(ExecutionPhase::TimedOut), "TIMEOUT");
+        assert_eq!(
+            phase_aria_label(ExecutionPhase::Admitted),
+            "Phase: Admitted"
+        );
         assert_eq!(phase_aria_label(ExecutionPhase::Running), "Phase: Running");
         assert_eq!(
             phase_aria_label(ExecutionPhase::Finished),
-            "Phase: Complete"
+            "Phase: Finished"
         );
+        assert_eq!(phase_aria_label(ExecutionPhase::Error), "Phase: Error");
         assert_eq!(
-            phase_aria_label(ExecutionPhase::TimedOut),
-            "Phase: Timed out"
+            phase_aria_label(ExecutionPhase::Canceled),
+            "Phase: Canceled"
         );
+        assert_eq!(phase_aria_label(ExecutionPhase::TimedOut), "Phase: Timeout");
     }
 
     #[test]
