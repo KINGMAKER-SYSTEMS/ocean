@@ -715,10 +715,6 @@
   text-align: center;
 }
 
-.ocean-floor__empty strong {
-  color: var(--fg);
-}
-
 .ocean-floor__replay {
   flex: 0 0 54px;
   gap: 10px;

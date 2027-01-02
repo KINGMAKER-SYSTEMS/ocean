@@ -94,6 +94,7 @@ pub fn from_snapshot_preserving_slots(
         seen_event_ids: Default::default(),
         integrity: IntegrityState::Live,
         last_error: None,
+        gap_range: None,
     }
 }
 
@@ -117,18 +118,12 @@ pub fn apply(mut state: ObservatoryState, event: EventEnvelope) -> ObservatorySt
         return state;
     }
     if state.cursor > 0 && cursor > state.cursor.saturating_add(1) {
-        state.integrity = IntegrityState::Gap;
+        mark_gap_interrupted(&mut state);
         state.last_error = Some(format!(
             "event gap {}–{}; state may be incomplete",
             state.cursor.saturating_add(1),
             cursor.saturating_sub(1)
         ));
-        for node in state.nodes.values_mut() {
-            if node.is_active() {
-                node.tools.clear();
-                node.permission_waiting = false;
-            }
-        }
         let reason = state.last_error.clone().unwrap_or_default();
         push_attention(
             &mut state,
@@ -424,8 +419,13 @@ pub fn apply(mut state: ObservatoryState, event: EventEnvelope) -> ObservatorySt
                 ),
             );
         }
-        EventPayload::StreamGap { reason, .. } => {
-            state.integrity = IntegrityState::Gap;
+        EventPayload::StreamGap {
+            from_cursor,
+            to_cursor,
+            reason,
+        } => {
+            mark_gap_interrupted(&mut state);
+            state.gap_range = Some((parse_cursor(&from_cursor), parse_cursor(&to_cursor)));
             state.last_error = Some(reason.clone());
             push_attention(
                 &mut state,
@@ -458,6 +458,22 @@ fn attention_item(
         occurred_at,
         dismissed: false,
         interrupted,
+    }
+}
+
+/// Reducer contract §3.6 steps 2-3: on any gap, flag every attention item
+/// already on the shelf as interrupted and clear in-flight tools and pending
+/// permissions on active nodes. Callers push the gap's own item afterwards.
+fn mark_gap_interrupted(state: &mut ObservatoryState) {
+    state.integrity = IntegrityState::Gap;
+    for item in &mut state.attention {
+        item.interrupted = true;
+    }
+    for node in state.nodes.values_mut() {
+        if node.is_active() {
+            node.tools.clear();
+            node.permission_waiting = false;
+        }
     }
 }
 
@@ -878,6 +894,71 @@ mod tests {
             .find(|item| item.reason.starts_with("event gap"))
             .expect("cursor jump raises attention");
         assert_eq!(gap.priority, AttentionPriority::High);
+        assert!(gap.interrupted);
+    }
+
+    fn permission_waiting_on_shelf() -> ObservatoryState {
+        let state = apply(ObservatoryState::default(), admitted(1, "a"));
+        let state = apply(
+            state,
+            payload_event(
+                2,
+                "a",
+                EventPayload::PermissionWaiting {
+                    reason_code: "fs_write".into(),
+                },
+            ),
+        );
+        assert!(state.nodes["a"].permission_waiting);
+        let item = state
+            .attention
+            .iter()
+            .find(|i| i.reason == "fs_write")
+            .unwrap();
+        assert!(!item.interrupted);
+        state
+    }
+
+    fn assert_gap_interrupted_shelf(state: &ObservatoryState) {
+        let item = state
+            .attention
+            .iter()
+            .find(|i| i.reason == "fs_write")
+            .unwrap();
+        assert!(item.interrupted);
+        assert!(!state.nodes["a"].permission_waiting);
+        assert!(state.nodes["a"].tools.is_empty());
+        assert_eq!(state.integrity, IntegrityState::Gap);
+    }
+
+    #[test]
+    fn cursor_jump_flags_existing_shelf_items_interrupted() {
+        let state = apply(permission_waiting_on_shelf(), admitted(5, "b"));
+        assert_gap_interrupted_shelf(&state);
+        assert_eq!(state.gap_range, None);
+    }
+
+    #[test]
+    fn explicit_stream_gap_flags_existing_shelf_items_and_records_range() {
+        let state = apply(
+            permission_waiting_on_shelf(),
+            payload_event(
+                3,
+                "",
+                EventPayload::StreamGap {
+                    from_cursor: "3".into(),
+                    to_cursor: "4".into(),
+                    reason: "dropped".into(),
+                },
+            ),
+        );
+        assert_gap_interrupted_shelf(&state);
+        assert_eq!(state.gap_range, Some((3, 4)));
+        let gap = state
+            .attention
+            .iter()
+            .find(|i| i.reason == "dropped")
+            .unwrap();
         assert!(gap.interrupted);
     }
 

@@ -243,7 +243,7 @@ fn topology_depth(snapshot: &Snapshot, execution_id: &str) -> Result<usize, Admi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cursor, ExecutionNode};
+    use crate::{Cursor, ExecutionNode, TruthProvenance};
 
     fn node(id: &str, root: &str, parent: Option<&str>) -> ExecutionNode {
         ExecutionNode {
@@ -255,6 +255,7 @@ mod tests {
             request_id: String::new(),
             phase: "running".into(),
             created_at: String::new(),
+            truth: TruthProvenance::HostObserved,
         }
     }
 
