@@ -190,6 +190,16 @@ mod tests {
         )
         .unwrap();
 
+        // Queue writes and the projection sample SQLite's clock in separate
+        // statements, so even an immediate read can cross a second boundary.
+        let sqlite_now = |s: &SqliteRoomStore| -> u64 {
+            s.conn
+                .query_row("SELECT CAST(strftime('%s', 'now') AS INTEGER)", [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        let before_queue = sqlite_now(&s);
         // Three outbox rows in allocation order; the first is the head.
         for id in ["ev-1", "ev-2", "ev-3"] {
             s.allocate_outbox_pending(
@@ -217,6 +227,7 @@ mod tests {
         s.close(&closed).unwrap();
 
         let projection = s.room_metrics_projection().unwrap();
+        let after_projection = sqlite_now(&s);
         assert_eq!(
             projection.access_states,
             vec![
@@ -245,32 +256,41 @@ mod tests {
             Some("ev-1"),
             "the head is the lowest `position`, which is allocation order"
         );
-        assert_eq!(depth.oldest_pending_age_seconds, 0, "just queued");
+        assert!(
+            depth.oldest_pending_age_seconds <= after_projection.saturating_sub(before_queue),
+            "a freshly queued row cannot be older than the queue-to-projection interval"
+        );
 
         // Age the first row by hand: the oldest pending row sets the age, and a
         // failed row or a row of unknown time does not.
-        let aged = |s: &SqliteRoomStore, id: &str, seconds: i64| {
+        let aged = |s: &SqliteRoomStore, id: &str, seconds: u64| {
+            let queued_at = sqlite_now(s) - seconds;
             s.conn
                 .execute(
-                    "UPDATE outbox SET queued_at = CAST(strftime('%s', 'now') AS INTEGER) - ?1
-                     WHERE client_event_id = ?2",
-                    params![seconds, id],
+                    "UPDATE outbox SET queued_at = ?1 WHERE client_event_id = ?2",
+                    params![queued_at, id],
                 )
                 .unwrap();
+            queued_at
         };
-        aged(&s, "ev-1", 90);
+        let assert_age = |s: &SqliteRoomStore, queued_at: u64| {
+            let before = sqlite_now(s);
+            let depth = s.room_metrics_projection().unwrap().outbox.remove(0);
+            let after = sqlite_now(s);
+            let expected = before.saturating_sub(queued_at)..=after.saturating_sub(queued_at);
+            assert!(expected.contains(&depth.oldest_pending_age_seconds));
+        };
+        let oldest_pending = aged(&s, "ev-1", 90);
         aged(&s, "ev-3", 500);
-        let depth = s.room_metrics_projection().unwrap().outbox.remove(0);
-        assert!((90..=92).contains(&depth.oldest_pending_age_seconds));
+        assert_age(&s, oldest_pending);
         s.conn
             .execute(
                 "UPDATE outbox SET queued_at = 0 WHERE client_event_id = 'ev-1'",
                 [],
             )
             .unwrap();
-        aged(&s, "ev-2", 30);
-        let depth = s.room_metrics_projection().unwrap().outbox.remove(0);
-        assert!((30..=32).contains(&depth.oldest_pending_age_seconds));
+        let remaining_pending = aged(&s, "ev-2", 30);
+        assert_age(&s, remaining_pending);
     }
 
     /// An outbox from before `queued_at` gains it, and the rows that wait count
