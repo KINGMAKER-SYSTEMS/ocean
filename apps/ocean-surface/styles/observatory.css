@@ -186,6 +186,7 @@
 }
 
 /* Visually hidden, but available to assistive technology. */
+.ocean-floor__connection-announcement,
 .ocean-floor__attention-alert {
   position: absolute;
   width: 1px;

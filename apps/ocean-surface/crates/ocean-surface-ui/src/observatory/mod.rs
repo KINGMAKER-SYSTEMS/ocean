@@ -1,5 +1,6 @@
 pub mod activity_pills;
 pub mod adapter;
+pub mod connection_announcement;
 pub mod domain;
 pub mod floor_body;
 pub mod inspector;
@@ -14,6 +15,7 @@ use leptos::prelude::*;
 
 use crate::daemon::Daemon;
 use adapter::ObservatoryClient;
+use connection_announcement::ConnectionAnnouncement;
 use domain::IntegrityState;
 use floor_body::{
     connection_details, daemon_health_url, empty_floor, floor_body, replay_disabled, FloorBody,
@@ -94,7 +96,7 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                         <span>"observatory · durable real events"</span>
                     </div>
                 </div>
-                <div class="ocean-floor__telemetry" aria-live="polite">
+                <div class="ocean-floor__telemetry">
                     <span class=format!("ocean-floor__connection is-{}", client.connection.get().label())>
                         <span class="ocean-floor__connection-dot"></span>
                         {move || client.connection.get().label()}
@@ -104,6 +106,7 @@ pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
                         format!("{} active · {} running", state.active_count(), state.running_count())
                     }}</span>
                     <span>{move || format!("cursor {}", client.state.get().cursor)}</span>
+                    <ConnectionAnnouncement connection=client.connection />
                 </div>
                 <div class="ocean-floor__header-actions">
                     <div class="ocean-floor__view-switch" role="group" aria-label="Observatory view">
