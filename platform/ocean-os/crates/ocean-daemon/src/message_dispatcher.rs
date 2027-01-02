@@ -9,7 +9,10 @@
 //! It never looks around on a timer, unless a message waits for a provider: then it
 //! reads the clock every 30 seconds. It sleeps until a message was queued, was
 //! stopped or has ended, until the time of the nearest deadline, start or wake, and,
-//! while one of them waits for it, until a session or a turn slot is free.
+//! while one of them waits for it, until a session or a turn slot is free. It never
+//! sleeps longer than [`LOOK_EVERY`] toward a moment of the clock, because the timer
+//! stands still while the computer sleeps: a deadline, start or wake that passed
+//! meanwhile is acted on within that time after the computer wakes.
 //!
 //! What it does follows from the table alone, so a restart loses nothing. A person
 //! who is faster takes the session, and the message goes on waiting. When
@@ -134,13 +137,19 @@ async fn dispatch(state: AppState) {
     }
 }
 
-/// Wait until this moment of the clock.
+/// The longest that the dispatcher sleeps toward a moment of the clock. The timer of
+/// the runtime stands still while the computer sleeps, so after this long it reads the
+/// table again. The same 30 seconds as `LOOK_EVERY` of `provider_wait.rs`.
+pub(super) const LOOK_EVERY: Duration = Duration::from_secs(30);
+
+/// Wait until this moment of the clock, or [`LOOK_EVERY`] if that is sooner. The
+/// caller reads the table again and asks again.
 async fn until(ms: Option<i64>) {
     let Some(ms) = ms else {
         return pending().await;
     };
-    let left = ms - Utc::now().timestamp_millis();
-    sleep(Duration::from_millis(left.try_into().unwrap_or(0))).await;
+    let left = (ms - Utc::now().timestamp_millis()).max(0) as u64;
+    sleep(Duration::from_millis(left).min(LOOK_EVERY)).await;
 }
 
 impl Blocked {
@@ -251,5 +260,47 @@ async fn stop(state: AppState, id: AgentTurnId) {
     }
     if let Some(turn_id) = state.session_messages.turn_to_stop(id).await {
         let _ = tell_turn_to_stop(&state, turn_id, turn_id).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn in_ms(ms: i64) -> Option<i64> {
+        Some(Utc::now().timestamp_millis() + ms)
+    }
+
+    /// The clock of the runtime stands still while the computer sleeps, so a moment
+    /// that is an hour away on the wall clock is looked at again after the cap.
+    #[tokio::test(start_paused = true)]
+    async fn a_moment_far_away_is_looked_at_again_within_the_cap() {
+        let start = Instant::now();
+        until(in_ms(3_600_000)).await;
+        assert_eq!(start.elapsed(), LOOK_EVERY);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_near_moment_is_waited_for_exactly() {
+        let start = Instant::now();
+        until(in_ms(5_000)).await;
+        let waited = start.elapsed();
+        assert!(waited <= Duration::from_secs(5), "{waited:?}");
+        assert!(waited >= Duration::from_millis(4_000), "{waited:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_moment_that_passed_does_not_wait() {
+        let start = Instant::now();
+        until(in_ms(-60_000)).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_due_waits_for_ever() {
+        let start = Instant::now();
+        let waited = tokio::time::timeout(Duration::from_secs(86_400), until(None)).await;
+        assert!(waited.is_err());
+        assert_eq!(start.elapsed(), Duration::from_secs(86_400));
     }
 }
