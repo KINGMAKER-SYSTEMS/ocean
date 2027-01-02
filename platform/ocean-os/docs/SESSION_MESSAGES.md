@@ -722,7 +722,10 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 
 | Part | What it does today | What becomes of it |
 | --- | --- | --- |
-| The check scripts of Surface, `ocean-heartbeat`, iMessage, Grok Bot | Send no id | Can send one, in no fixed order |
+| `ocean-heartbeat` | Sends no id | Can send one, in no fixed order |
+| The check scripts of Surface (`smoke.sh`, `capture-gauntlet-cli.sh`) | Send a fresh `message_id` with each turn, so the daemon can recover a lost answer instead of starting again | Done |
+| The iMessage bridge (`ocean-imessage`, [`TurnMessageID.swift`](../integrations/ocean-imessage/Sources/OceanIMessage/TurnMessageID.swift)) | Sends a `message_id` made from the iMessage guid with each turn, the same one again when a lost answer has it submit the turn once more, and the daemon answers with the first turn | Done |
+| Grok Bot ([`control.py`](../integrations/grokbot/control.py)) | Sends a `message_id` with each dispatch, stored with the job and sent again on a repeat, and the daemon answers with the first turn | Done |
 | The ACP bridge (`ocean-acp`, [`daemon.rs`](../crates/ocean-acp/src/daemon.rs)) | Sends a `message_id` with each prompt, the same one again when a lost answer has it submit the prompt once more, and the daemon answers with the first turn | Done |
 | `ocean_eval.py` (`daemon_turn`) | Sends a fresh `message_id` with each turn and repeats it when the same turn folder is posted again | Done |
 | Mentions from a shared room ([`persistent_rooms.rs`](../crates/ocean-daemon/src/persistent_rooms.rs)) | Wait in memory, so a restart or a refusal loses them | Saved together with the message that brought them |
