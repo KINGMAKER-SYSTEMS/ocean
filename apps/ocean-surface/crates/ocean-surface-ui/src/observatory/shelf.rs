@@ -1,15 +1,41 @@
-//! The Ocean Floor attention shelf: the at most ten items the operator sees
-//! first, ordered by priority and then by recency, plus the count of the rest.
+//! The Ocean Floor attention shelf: the first three items in compact mode or
+//! ten in wide mode, ordered by priority and recency, plus the count of the rest.
 //!
 //! The reducer (`reducer::push_attention`) already keeps `state.attention`
 //! ordered by priority, then newest `occurred_at` first, and capped at 128
 //! entries. This module only picks the shelf window out of that list, so the
 //! ordering and the `+N more` aggregate can be checked without a browser.
 
+use leptos::prelude::{on_cleanup, RwSignal, Set};
+use send_wrapper::SendWrapper;
+use wasm_bindgen::{closure::Closure, JsCast};
+
 use crate::observatory::domain::{AttentionItem, AttentionPriority};
 
 /// How many attention items the shelf shows before it aggregates (contract §4.4).
-pub const SHELF_CAPACITY: usize = 10;
+const SHELF_CAPACITY: usize = 10;
+const COMPACT_SHELF_CAPACITY: usize = 3;
+// Same breakpoint as the compact block in styles/observatory.css.
+const COMPACT_QUERY: &str = "(max-width: 760px), (pointer: coarse)";
+
+pub fn compact_mode() -> RwSignal<bool> {
+    let query = web_sys::window()
+        .and_then(|window| window.match_media(COMPACT_QUERY).ok())
+        .flatten();
+    let compact = RwSignal::new(query.as_ref().is_some_and(|query| query.matches()));
+    if let Some(query) = query {
+        let current = query.clone();
+        let change = Closure::<dyn Fn()>::new(move || compact.set(current.matches()));
+        let _ = query.add_event_listener_with_callback("change", change.as_ref().unchecked_ref());
+        let listener = SendWrapper::new((query, change));
+        on_cleanup(move || {
+            let (query, change) = listener.take();
+            let _ = query
+                .remove_event_listener_with_callback("change", change.as_ref().unchecked_ref());
+        });
+    }
+    compact
+}
 
 /// The row the shelf shows when nothing needs attention (contract §4.5).
 pub const EMPTY_SHELF_TEXT: &str =
@@ -67,15 +93,21 @@ pub fn shelf_order(items: &[AttentionItem]) -> Vec<AttentionItem> {
     ordered
 }
 
-/// Picks the shelf window: the first [`SHELF_CAPACITY`] items in shelf order;
-/// everything past that is counted as hidden. Dismissed items are dropped
-/// first, since the contract removes them from the shelf.
 pub fn attention_shelf(items: &[AttentionItem]) -> AttentionShelf {
+    shelf_window(items, SHELF_CAPACITY)
+}
+
+pub fn compact_attention_shelf(items: &[AttentionItem]) -> AttentionShelf {
+    shelf_window(items, COMPACT_SHELF_CAPACITY)
+}
+
+/// Picks the first active items in shelf order and counts any active overflow.
+fn shelf_window(items: &[AttentionItem], capacity: usize) -> AttentionShelf {
     let ordered = shelf_order(items);
     let visible: Vec<AttentionItem> = ordered
         .iter()
         .filter(|item| !item.dismissed)
-        .take(SHELF_CAPACITY)
+        .take(capacity)
         .cloned()
         .collect();
     let shown = visible.len();
@@ -222,6 +254,33 @@ mod tests {
             .all(|item| item.priority == AttentionPriority::High));
         assert_eq!(shelf.hidden, 1);
         assert_eq!(shelf.more_label().as_deref(), Some("+1 more"));
+    }
+
+    #[test]
+    fn five_active_items_show_three_in_compact_and_all_five_in_wide() {
+        let mut items: Vec<_> = (0..6)
+            .map(|index| {
+                item(
+                    &format!("exec-{index}"),
+                    AttentionPriority::High,
+                    &format!("2026-07-17T00:00:{index:02}Z"),
+                )
+            })
+            .collect();
+        items[5].dismissed = true;
+
+        let compact = compact_attention_shelf(&items);
+        let ids: Vec<_> = compact
+            .visible
+            .iter()
+            .map(|item| item.execution_id.as_str())
+            .collect();
+        assert_eq!(ids, ["exec-4", "exec-3", "exec-2"]);
+        assert_eq!(compact.more_label().as_deref(), Some("+2 more"));
+
+        let wide = attention_shelf(&items);
+        assert_eq!(wide.visible.len(), 5);
+        assert_eq!(wide.more_label(), None);
     }
 
     #[test]

@@ -27,7 +27,18 @@ use shelf::{attention_shelf, dismiss_attention, AttentionShelf};
 #[component]
 pub fn OceanFloor(daemon: Daemon, open: RwSignal<bool>) -> impl IntoView {
     let client = ObservatoryClient::new();
-    let shelf = Memo::new(move |_| attention_shelf(&client.state.get().attention));
+    let shelf = {
+        let compact = shelf::compact_mode();
+        Memo::new(move |_| {
+            client.state.with(|state| {
+                if compact.get() {
+                    shelf::compact_attention_shelf(&state.attention)
+                } else {
+                    attention_shelf(&state.attention)
+                }
+            })
+        })
+    };
     let selected = RwSignal::new(None::<String>);
     let semantic_view = RwSignal::new(forced_colors_active());
     let replay = RwSignal::new(false);

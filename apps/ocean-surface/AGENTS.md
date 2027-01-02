@@ -397,6 +397,8 @@ selected execution past the cap renders the §6.3 aggregate-view notice instead
 (`observatory/inspector/aggregate.rs::is_in_aggregate_view`, layout computed
 only while the inspector is open); test it with `cargo test -p ocean-surface-ui observatory::inspector`.
 
+The attention shelf shows three active items in compact mode (`(max-width: 760px), (pointer: coarse)`) or ten otherwise. It follows media-query changes, and `+N more` counts only active items outside the window.
+
 Each shelf item has a Dismiss control. It sets `dismissed` on that item in client state through the pure `observatory/shelf.rs::dismiss_attention` (the execution is unchanged), and the reducer's next event for the same condition replaces it with a fresh item that shows again; test it with `cargo test -p ocean-surface-ui observatory::shelf`.
 
 Run `cargo test -p ocean-surface-ui observatory::scene::tests` to check
