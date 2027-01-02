@@ -182,7 +182,10 @@ turn could repeat a push, so it is told to check first what is already done.
 
 One task in the daemon, the dispatcher, acts on the rows. It sleeps until a message
 is queued, is stopped or ends, a deadline, a start or a wake is due, a session or a
-turn slot that one of them waits for is free, or the daemon starts. Then it
+turn slot that one of them waits for is free, or the daemon starts. It never sleeps
+longer than 30 seconds toward a moment of the clock, because the timer stands still
+while the computer sleeps: what came due meanwhile is acted on within 30 seconds of
+the wake. Then it
 
 1. tells the turns of messages that were stopped (`built`);
 2. ends messages that are past their deadline, and those that wait for nothing any more
@@ -625,6 +628,7 @@ guesses.
 | Time to answer a question | 24 h | `built` |
 | Time for a queued room mention | 1 h | `planned` |
 | Time for a note to be read | 7 days | `built` |
+| Longest sleep of the dispatcher toward a deadline, start or wake | 30 s | `built` |
 
 ## When things go wrong
 
@@ -736,9 +740,6 @@ added message (`POST /v1/agent/sessions/{id}/messages`), speech
 
 - The limits and rules bind the session tools. They do not contain an agent with
   a shell, which acts as the user that runs the daemon.
-- The clock of a deadline stands still while the computer sleeps, unless something
-  waits for a provider. Ocean notices a deadline that passed meanwhile when the rest
-  of the time is over, or as soon as it has something else to do.
 - A session cannot send a message to a session on another machine. Rooms carry those.
 
 ## Source and checks

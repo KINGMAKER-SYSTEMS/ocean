@@ -493,8 +493,9 @@ target.
   The dispatcher sleeps on `SessionMessages::news`, on the nearest time in the table
   and, only while a message waits for one, on `AgentRuntime::session_freed` and
   `TurnLimiter::freed`; both have this one listener. Whatever else can make a
-  message startable has to wake it, and a pass that changes nothing must not. Only
-  while a message waits for a provider does it also look every 30 s.
+  message startable has to wake it, and a pass that changes nothing must not. It
+  never sleeps longer than 30 s toward a moment of the clock (the timer stands still
+  while the computer sleeps), and looks every 30 s while a message waits for a provider.
   Every stop is saved for the whole tree by the store. Where that is saved,
   `pass_on` hands the running ones to the dispatcher, because the caller may be
   gone. `POST /v1/requests/{id}/cancel` stops the whole session but its jobs. While no turn

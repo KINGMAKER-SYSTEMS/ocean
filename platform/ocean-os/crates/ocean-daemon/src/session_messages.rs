@@ -4265,6 +4265,10 @@ mod tests {
                 "Time for a note to be read",
                 format!("{} days", ocean_store::session_messages::NOTE_DAYS),
             ),
+            (
+                "Longest sleep of the dispatcher toward a deadline, start or wake",
+                format!("{} s", crate::message_dispatcher::LOOK_EVERY.as_secs()),
+            ),
         ];
         assert_eq!(documented, limits);
 
