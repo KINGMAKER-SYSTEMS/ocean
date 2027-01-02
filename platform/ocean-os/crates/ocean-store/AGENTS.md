@@ -489,6 +489,8 @@ part that a person made is never `limited`. Verify with
   sequence conversions, owner display names, capability normalization, the
   room enum TEXT codecs (artifact kind/state, participant kind, message
   kind), `parse_ts` offset normalisation, and `synchronous_label`.
+- `cargo test --locked -p ocean-store --lib room_metrics::tests` checks outbox
+  age against SQLite clock samples instead of assuming writes and reads share a second.
 - `cargo test --locked -p ocean-store --lib room_latest_attention`
 - `cargo test --locked -p ocean-store --lib room_conversational_tail`
 - `cargo clippy -p ocean-store --all-targets -- -D warnings`
